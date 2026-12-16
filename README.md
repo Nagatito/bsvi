@@ -45,8 +45,6 @@ Download the ZIP package or, when available, `BetterSettings.dll` from
 1. Close the game.
 2. Place `BetterSettings.dll` in your loader's `mods` folder. If you downloaded
    the ZIP, merge its `mods` folder into your loader's installation folder.
-3. If upgrading from CWVI, remove `CustomWallpapersVI.dll` from the loader's
-   mods folder and keep your `mods/BSVI` content.
 4. Start the game, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
 
 On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
@@ -102,7 +100,7 @@ ringtone choices are stored per protagonist where applicable.
 ## Troubleshooting
 
 - **The app or shortcut is missing:** confirm `BetterSettings.dll` is in the
-  active loader's `mods` folder and that only one BSVI/CWVI DLL is enabled.
+  active loader's `mods` folder and that only one BSVI DLL is enabled.
 - **Custom files are not listed:** check that the files are in the exact
   `mods/BSVI/Wallpapers` or `mods/BSVI/Ringtones` folder and use PNG/JPEG/GIF for
   wallpapers or MP3/WAV for ringtones. Reopen the relevant gallery to refresh.
