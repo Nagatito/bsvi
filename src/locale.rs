@@ -1,0 +1,132 @@
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+static PORTUGUESE: AtomicBool = AtomicBool::new(false);
+static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+const FILE: &str = "language.txt";
+
+pub fn load() {
+    let choice =
+        crate::wallpaper::preference_path(FILE).and_then(|path| std::fs::read_to_string(path).ok());
+    let value = match choice.as_deref().map(str::trim) {
+        Some("pt-BR") => 1,
+        Some("en") => 2,
+        _ => 0,
+    };
+    LANGUAGE.store(value, Ordering::Release);
+}
+
+pub fn choice() -> usize {
+    usize::from(LANGUAGE.load(Ordering::Acquire))
+}
+
+pub const CHOICES: usize = 3;
+
+pub fn name(choice: usize) -> &'static str {
+    match choice {
+        1 => "Português (Brasil)",
+        2 => "English",
+        _ => text("Automatic"),
+    }
+}
+
+pub fn select(choice: usize) -> std::io::Result<()> {
+    let value = ["auto", "pt-BR", "en"]
+        .get(choice)
+        .ok_or_else(|| std::io::Error::other("invalid language"))?;
+    let path = crate::wallpaper::preference_path(FILE)
+        .ok_or_else(|| std::io::Error::other("preferences unavailable"))?;
+    crate::wallpaper::write_preference(&path, value)?;
+    LANGUAGE.store(choice as u8, Ordering::Release);
+    Ok(())
+}
+
+pub fn portuguese() -> bool {
+    match LANGUAGE.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => PORTUGUESE.load(Ordering::Acquire),
+    }
+}
+
+pub fn update(hash: u32) -> bool {
+    // GET_CURRENT_LANGUAGE returns JOAAT keys, including the fallback "en".
+    let portuguese = matches!(hash, 0xBCC4_F740 | 0x6FCD_F60B | 0xCEFF_B43A);
+    let changed = PORTUGUESE.swap(portuguese, Ordering::AcqRel) != portuguese;
+    changed && LANGUAGE.load(Ordering::Acquire) == 0
+}
+
+pub fn text(english: &str) -> &str {
+    if !portuguese() {
+        return english;
+    }
+    match english {
+        "Adjust clip" => "Ajustar trecho",
+        "Start" => "Início",
+        "End" => "Fim",
+        "Listen to clip" => "Ouvir trecho",
+        "Apply clip" => "Aplicar trecho",
+        "Loading waveform..." => "Carregando forma de onda...",
+        "Left/right adjusts position." => "Esq./dir. ajusta a posição.",
+        "Confirm · Ringtone options" => "Confirmar · Opções do toque",
+        "Automatic" => "Automático",
+        "Confirm · Apply and listen" => "Confirmar · Aplicar e ouvir",
+        "Confirm · Restore original" => "Confirmar · Restaurar original",
+        "Playing preview…" => "Reproduzindo prévia…",
+        "Left/right adjusts. Confirm." => "Esq./dir. ajusta. Confirme.",
+        "Checking wallpaper folder..." => "Procurando imagens...",
+        "Wallpaper added." => "Imagem importada.",
+        "Add from URL" => "Adicionar URL",
+        "Apply" => "Aplicar",
+        "Adjust crop" => "Ajustar corte",
+        "Stick / arrows: Move" => "Analógico / setas: Mover",
+        "D-pad L/R or Tab: Buttons" => "Direcional E/D ou Tab",
+        "Reset" => "Redefinir",
+        "Save crop" => "Salvar corte",
+        "Loading original image..." => "Carregando imagem original...",
+        "Could not save crop." => "Falha ao salvar o corte.",
+        "Could not open original." => "Falha ao abrir a imagem.",
+        "Import from URL" => "Importar por URL",
+        "Paste a direct HTTPS link" => "Cole um link HTTPS direto",
+        "to a PNG, JPEG or GIF." => "para um PNG, JPEG ou GIF.",
+        "Downloading image..." => "Baixando imagem...",
+        "Up to 32 MB" => "Até 32 MB",
+        "Cancel" => "Cancelar",
+        "Import" => "Importar",
+        "Clipboard is unavailable." => "Área de transferência indisponível.",
+        "Clipboard has no usable link." => "Nenhum link válido para colar.",
+        "Saved to folder. Reopen gallery." => "Imagem salva. Reabra a galeria.",
+        "Download interrupted." => "Download interrompido.",
+        "Download failed. Check the link." => "Falha no download. Confira o link.",
+        "Use a direct HTTPS image link." => "Use um link HTTPS direto para a imagem.",
+        "A download is still stopping." => "Aguarde o cancelamento do download.",
+        "Could not start download." => "Falha ao iniciar o download.",
+        "Image exceeds 32 MB." => "A imagem excede 32 MB.",
+        "Image exceeds 40 megapixels." => "A imagem excede 40 megapixels.",
+        "Link must point to a PNG, JPEG or GIF." => "O link deve apontar para um PNG, JPEG ou GIF.",
+        "GIF exceeds the animation limits." => "GIF excede os limites de animação.",
+        "This image could not be read." => "Não foi possível ler a imagem.",
+        "Import cancelled." => "Importação cancelada.",
+        "Could not write wallpaper file." | "Could not save wallpaper file." => {
+            "Falha ao salvar a imagem."
+        }
+        "Gallery full. Remove an imported image." => "Galeria cheia. Remova uma imagem.",
+        "Restart BSVI to import more images." => "Reinicie o jogo para importar mais.",
+        "Wallpaper folder unavailable." => "Pasta de imagens indisponível.",
+        "Original ringtone" => "Original do jogo",
+        "In use" => "Em uso",
+        "No custom ringtones" => "Nenhum toque personalizado",
+        "Add MP3 or WAV files to" => "Adicione arquivos MP3 ou WAV em",
+        "Back · BSVI menu" => "Voltar · Menu do BSVI",
+        "The list refreshes when reopened." => "A lista atualiza ao reabrir Toques.",
+        "Confirm · Use ringtone" => "Confirmar · Usar toque",
+        "Custom audio plays in the Dreamy slot." => "Toque personalizado no slot Onírico.",
+        "Ringtone folder unavailable." => "Pasta de toques indisponível.",
+        "Character unavailable." => "Personagem indisponível.",
+        "Preparing ringtone..." => "Preparando toque...",
+        "Ringtone saved." => "Toque salvo.",
+        "Ringtone service unavailable." => "Recurso de toques indisponível.",
+        "Could not open audio file." => "Não foi possível abrir o áudio.",
+        "Could not save ringtone." => "Não foi possível salvar o toque.",
+        _ => english,
+    }
+}

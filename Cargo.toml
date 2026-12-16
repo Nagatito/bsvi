@@ -1,0 +1,24 @@
+[package]
+name = "better-settings-vi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "BetterSettings for the GTA VI phone"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "better_settings_vi"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+windows = {version="0.62.2", features=["Win32_Graphics_Direct3D","Win32_Graphics_Direct3D12","Win32_Graphics_Dxgi_Common","Win32_Graphics_Imaging","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_Networking_WinHttp","Win32_Media_MediaFoundation"]}
+windows-sys = {version="0.61.2", features=["Win32_System_LibraryLoader","Win32_System_Memory"]}
+tracing = "0.1"
+
+opus-pure = { path = "vendor/opus-pure" }

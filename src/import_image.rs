@@ -1,0 +1,347 @@
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use windows::Win32::{
+    Foundation::GENERIC_READ,
+    Graphics::Imaging::*,
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+        StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToUInt32},
+    },
+};
+use windows::core::{Interface, PCWSTR, w};
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crop {
+    pub x: u16,
+    pub y: u16,
+    pub zoom: u16,
+}
+impl Default for Crop {
+    fn default() -> Self {
+        Self {
+            x: 500,
+            y: 500,
+            zoom: 100,
+        }
+    }
+}
+impl Crop {
+    pub fn rectangle(self, width: u32, height: u32) -> [u32; 4] {
+        let h = (height.min(width.saturating_mul(2)) * 100 / u32::from(self.zoom.clamp(100, 300)))
+            .max(1);
+        let w = (h / 2).max(1);
+        [
+            (width - w) * u32::from(self.x.min(1000)) / 1000,
+            (height - h) * u32::from(self.y.min(1000)) / 1000,
+            w,
+            h,
+        ]
+    }
+}
+pub struct Image {
+    pub pixels: Box<[u8]>,
+    pub width: u32,
+    pub height: u32,
+}
+pub fn decode(path: &Path) -> Result<(Box<[u8]>, bool), String> {
+    decode_crop(path, Crop::default())
+}
+pub fn decode_crop(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
+    load_image(path, Some(crop)).map(|(image, warning)| (image.pixels, warning))
+}
+pub fn editor_image(path: &Path) -> Result<Image, String> {
+    if is_gif(path) {
+        let (mut frames, width, height, _) = compose_gif(path, None)?;
+        return Ok(Image {
+            pixels: frames.remove(0).0,
+            width: width as u32,
+            height: height as u32,
+        });
+    }
+    load_image(path, None).map(|(image, _)| image)
+}
+fn load_image(path: &Path, crop: Option<Crop>) -> Result<(Image, bool), String> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
+    let _apartment = Apartment;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    (|| -> windows::core::Result<_> {
+        unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let decoder = factory.CreateDecoderFromFilename(
+                PCWSTR(name.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let source: IWICBitmapSource = frame.cast()?;
+            let (mut width, mut height) = (0, 0);
+            source.GetSize(&mut width, &mut height)?;
+            if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 40_000_000 {
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(0x80070057u32 as i32),
+                    "image exceeds the 40 megapixel limit",
+                ));
+            }
+            let rotation = match orientation(&frame) {
+                2 => WICBitmapTransformFlipHorizontal,
+                3 => WICBitmapTransformRotate180,
+                4 => WICBitmapTransformFlipVertical,
+                5 => WICBitmapTransformOptions(
+                    WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+                ),
+                6 => WICBitmapTransformRotate90,
+                7 => WICBitmapTransformOptions(
+                    WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+                ),
+                8 => WICBitmapTransformRotate270,
+                _ => WICBitmapTransformRotate0,
+            };
+            let source = if rotation == WICBitmapTransformRotate0 {
+                source
+            } else {
+                let rotate = factory.CreateBitmapFlipRotator()?;
+                rotate.Initialize(&source, rotation)?;
+                rotate.cast::<IWICBitmapSource>()?
+            };
+            source.GetSize(&mut width, &mut height)?;
+            let warning = width >= height;
+            let (source, output_width, output_height) = if let Some(crop) = crop {
+                let [x, y, w, h] = crop.rectangle(width, height);
+                let rect = WICRect {
+                    X: x as i32,
+                    Y: y as i32,
+                    Width: w as i32,
+                    Height: h as i32,
+                };
+                let clip = factory.CreateBitmapClipper()?;
+                clip.Initialize(&source, &rect)?;
+                (clip.cast::<IWICBitmapSource>()?, 256, 512)
+            } else {
+                let largest = width.max(height);
+                let scale = largest.min(1024);
+                (
+                    source,
+                    ((u64::from(width) * u64::from(scale) / u64::from(largest)) as u32).max(1),
+                    ((u64::from(height) * u64::from(scale) / u64::from(largest)) as u32).max(1),
+                )
+            };
+            let scale = factory.CreateBitmapScaler()?;
+            scale.Initialize(
+                &source,
+                output_width,
+                output_height,
+                WICBitmapInterpolationModeFant,
+            )?;
+            let rgba = factory.CreateFormatConverter()?;
+            rgba.Initialize(
+                &scale,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let mut pixels =
+                vec![0; (output_width * output_height * 4) as usize].into_boxed_slice();
+            rgba.CopyPixels(std::ptr::null(), output_width * 4, &mut pixels)?;
+            for pixel in pixels.chunks_exact_mut(4) {
+                let alpha = u16::from(pixel[3]);
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * alpha + 26 * (255 - alpha)) / 255) as u8;
+                }
+                pixel[3] = 255;
+            }
+            Ok((
+                Image {
+                    pixels,
+                    width: output_width,
+                    height: output_height,
+                },
+                warning,
+            ))
+        }
+    })()
+    .map_err(|error| error.to_string())
+}
+
+unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> u32 {
+    unsafe {
+        let Ok(reader) = frame.GetMetadataQueryReader() else {
+            return 1;
+        };
+        for key in [w!("/app1/ifd/{ushort=274}"), w!("/ifd/{ushort=274}")] {
+            let mut value = PROPVARIANT::default();
+            let read = reader.GetMetadataByName(key, &mut value);
+            let orientation = read.and_then(|_| PropVariantToUInt32(&value));
+            let _ = PropVariantClear(&mut value);
+            if let Ok(value) = orientation {
+                return value;
+            }
+        }
+        1
+    }
+}
+pub const GIF_WIDTH: usize = 128;
+pub const GIF_HEIGHT: usize = 256;
+const GIF_PLAYBACK_FRAMES: u32 = 48;
+pub type GifFrame = (Box<[u8]>, u32);
+
+pub fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+fn gif_value(reader: &IWICMetadataQueryReader, key: PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut value = PROPVARIANT::default();
+        let result = reader
+            .GetMetadataByName(key, &mut value)
+            .and_then(|_| PropVariantToUInt32(&value))
+            .ok();
+        let _ = PropVariantClear(&mut value);
+        result
+    }
+}
+
+/// Compose partial GIF frames on the cropped output canvas before publication.
+pub fn gif_frames(path: &Path, crop: Crop) -> Result<(Vec<GifFrame>, bool), String> {
+    compose_gif(path, Some(crop)).map(|(frames, _, _, warning)| (frames, warning))
+}
+
+fn compose_gif(
+    path: &Path,
+    crop: Option<Crop>,
+) -> Result<(Vec<GifFrame>, usize, usize, bool), String> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
+    let _apartment = Apartment;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    (|| -> windows::core::Result<_> {
+        unsafe {
+            let invalid = || {
+                windows::core::Error::new(
+                    windows::core::HRESULT(0x80070057u32 as i32),
+                    "GIF exceeds the animation limits or is malformed",
+                )
+            };
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let decoder = factory.CreateDecoderFromFilename(
+                PCWSTR(name.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let meta = decoder.GetMetadataQueryReader()?;
+            let width = gif_value(&meta, w!("/logscrdesc/Width")).ok_or_else(invalid)?;
+            let height = gif_value(&meta, w!("/logscrdesc/Height")).ok_or_else(invalid)?;
+            let count = decoder.GetFrameCount()?;
+            if width == 0
+                || height == 0
+                || u64::from(width) * u64::from(height) > 4_194_304
+                || !(1..=240).contains(&count)
+            {
+                return Err(invalid());
+            }
+            let ([x, y, w, h], output_width, output_height) = if let Some(crop) = crop {
+                (crop.rectangle(width, height), GIF_WIDTH, GIF_HEIGHT)
+            } else {
+                let largest = width.max(height);
+                let scale = largest.min(512);
+                (
+                    [0, 0, width, height],
+                    (width * scale / largest).max(1) as usize,
+                    (height * scale / largest).max(1) as usize,
+                )
+            };
+            let xs: Vec<_> = (0..output_width)
+                .map(|i| x + i as u32 * w / output_width as u32)
+                .collect();
+            let ys: Vec<_> = (0..output_height)
+                .map(|i| y + i as u32 * h / output_height as u32)
+                .collect();
+            let mut canvas = [26, 26, 26, 255].repeat(output_width * output_height);
+            let mut frames: Vec<GifFrame> = Vec::new();
+            let sampled_count = count.min(GIF_PLAYBACK_FRAMES);
+            let mut last_sample = None;
+            for index in 0..if crop.is_some() { count } else { 1 } {
+                let frame = decoder.GetFrame(index)?;
+                let info = frame.GetMetadataQueryReader()?;
+                let left = gif_value(&info, w!("/imgdesc/Left")).unwrap_or(0);
+                let top = gif_value(&info, w!("/imgdesc/Top")).unwrap_or(0);
+                let disposal = gif_value(&info, w!("/grctlext/Disposal")).unwrap_or(0);
+                let delay = gif_value(&info, w!("/grctlext/Delay")).unwrap_or(10);
+                let (mut fw, mut fh) = (0, 0);
+                frame.GetSize(&mut fw, &mut fh)?;
+                if fw == 0
+                    || fh == 0
+                    || left.saturating_add(fw) > width
+                    || top.saturating_add(fh) > height
+                {
+                    return Err(invalid());
+                }
+                let rgba = factory.CreateFormatConverter()?;
+                rgba.Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppRGBA,
+                    WICBitmapDitherTypeNone,
+                    None::<&IWICPalette>,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )?;
+                let mut source = vec![0; (fw * fh * 4) as usize];
+                rgba.CopyPixels(std::ptr::null(), fw * 4, &mut source)?;
+                let saved = (disposal == 3).then(|| canvas.clone());
+                for (row, &sy) in ys.iter().enumerate() {
+                    if !(top..top + fh).contains(&sy) {
+                        continue;
+                    }
+                    for (column, &sx) in xs.iter().enumerate() {
+                        if !(left..left + fw).contains(&sx) {
+                            continue;
+                        }
+                        let src = (((sy - top) * fw + sx - left) * 4) as usize;
+                        let dst = (row * output_width + column) * 4;
+                        if source[src + 3] != 0 {
+                            canvas[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+                        }
+                    }
+                }
+                let duration = delay.saturating_mul(10).clamp(40, 60_000);
+                let sample = index * sampled_count / count;
+                if last_sample != Some(sample) {
+                    frames.push((canvas.clone().into_boxed_slice(), duration));
+                    last_sample = Some(sample);
+                } else if let Some((_, held_duration)) = frames.last_mut() {
+                    *held_duration += duration;
+                }
+                if let Some(saved) = saved {
+                    canvas = saved;
+                } else if disposal == 2 {
+                    for (row, &sy) in ys.iter().enumerate() {
+                        if !(top..top + fh).contains(&sy) {
+                            continue;
+                        }
+                        for (column, &sx) in xs.iter().enumerate() {
+                            if (left..left + fw).contains(&sx) {
+                                let dst = (row * output_width + column) * 4;
+                                canvas[dst..dst + 4].copy_from_slice(&[26, 26, 26, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((frames, output_width, output_height, width >= height))
+        }
+    })()
+    .map_err(|error| error.to_string())
+}

@@ -1,0 +1,15 @@
+/target/
+/builds/*
+!/builds/.gitkeep
+/references/PandaMart-4/
+/references/PandaMart-source/
+/references/VISE-0.6.0-source/
+/references/VISE-Developer-SDK-0.6.0/
+/references/*.zip
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+/pandamart-base/
+/scripts/build-panda.ps1
