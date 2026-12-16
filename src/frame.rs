@@ -33,6 +33,7 @@ enum Screen {
 struct Display {
     screen: Screen,
     frame: Option<Arc<Frame>>,
+    preview: Option<GalleryPreview>,
     refreshing: bool,
     blur_draft: Option<u8>,
     language_focus: Option<usize>,
@@ -45,6 +46,7 @@ struct Display {
 static DISPLAY: Mutex<Display> = Mutex::new(Display {
     screen: Screen::Home,
     frame: None,
+    preview: None,
     refreshing: false,
     blur_draft: None,
     language_focus: None,
@@ -368,6 +370,68 @@ pub struct Frame {
     pub regions: Box<[[u32; 4]]>,
 }
 
+struct GalleryPreview {
+    item: Arc<Wallpaper>,
+    applied: bool,
+    origin: [u32; 2],
+    started: std::time::Instant,
+    next: std::time::Instant,
+    card: Option<Arc<PreviewCard>>,
+}
+
+pub struct PreviewCard {
+    pub key: (usize, usize, bool),
+    pub origin: [u32; 2],
+    pub rgba: Vec<u8>,
+}
+
+pub const PREVIEW_WIDTH: u32 = CARD_WIDTH as u32;
+pub const PREVIEW_HEIGHT: u32 = CARD_HEIGHT as u32;
+pub const PREVIEW_PITCH: u32 = (PREVIEW_WIDTH * 4).div_ceil(256) * 256;
+
+impl GalleryPreview {
+    fn update(&mut self) {
+        let now = std::time::Instant::now();
+        if now < self.next {
+            return;
+        }
+        self.next = now + crate::import_image::GIF_UPDATE_INTERVAL;
+        let index = crate::import_image::gif_frame_at(
+            &self.item.animation,
+            (now - self.started).as_millis() as u64,
+        );
+        if index == 0 {
+            self.card = None;
+            return;
+        }
+        let key = (self.item.id, index, self.applied);
+        if self.card.as_ref().is_some_and(|card| card.key == key) {
+            return;
+        }
+        let mut row_pixels = BACKGROUND.repeat(WIDTH * CARD_HEIGHT);
+        draw_card(
+            &mut row_pixels,
+            0,
+            &self.item,
+            true,
+            self.applied,
+            Some(index),
+        );
+        let mut rgba = vec![0; (PREVIEW_PITCH * PREVIEW_HEIGHT) as usize];
+        for (source, target) in row_pixels
+            .chunks_exact(WIDTH * 4)
+            .zip(rgba.chunks_exact_mut(PREVIEW_PITCH as usize))
+        {
+            target[..CARD_WIDTH * 4].copy_from_slice(&source[..CARD_WIDTH * 4]);
+        }
+        self.card = Some(Arc::new(PreviewCard {
+            key,
+            origin: self.origin,
+            rgba,
+        }));
+    }
+}
+
 pub fn prepare() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
@@ -422,6 +486,7 @@ pub fn open() -> bool {
 pub fn close() {
     if OPEN.swap(false, Ordering::AcqRel) {
         let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        display.preview = None;
         display.prompt = None;
         display.ringtones = None;
         phonescreen::want(false);
@@ -439,15 +504,16 @@ pub fn found() -> bool {
 pub fn has_surface() -> bool {
     found() || SHORTCUT_DISPLAY.load(Ordering::Acquire) != 0
 }
-pub fn current() -> Option<Arc<Frame>> {
+pub fn current() -> Option<(Arc<Frame>, Option<Arc<PreviewCard>>)> {
     if !found() {
-        return crate::integration::shortcut_probe::presentation().map(shortcut_frame);
+        return crate::integration::shortcut_probe::presentation()
+            .map(|selected| (shortcut_frame(selected), None));
     }
-    DISPLAY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .frame
-        .clone()
+    let display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    Some((
+        display.frame.clone()?,
+        display.preview.as_ref().and_then(|p| p.card.clone()),
+    ))
 }
 pub fn copied(_: u64) {
     COPIED.store(true, Ordering::Release);
@@ -625,6 +691,26 @@ pub fn back() -> bool {
 
 fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active: Option<&str>) {
     display.screen = screen;
+    display.preview = None;
+    if display.editor.is_none()
+        && display.actions.is_none()
+        && display.prompt.is_none()
+        && display.notice.is_none()
+        && let Screen::Gallery { selected, scroll } = screen
+        && let Some(item) = files.get(selected).filter(|item| item.animation.len() > 1)
+        && let Some(top) = (selected / 2 * ROW_PITCH).checked_sub(scroll)
+        && top + CARD_HEIGHT <= VIEW_HEIGHT
+    {
+        let now = std::time::Instant::now();
+        display.preview = Some(GalleryPreview {
+            item: item.clone(),
+            applied: wallpaper::is_selected(item, active),
+            origin: [(20 + selected % 2 * 238) as u32, (VIEW_TOP + top) as u32],
+            started: now,
+            next: now,
+            card: None,
+        });
+    }
     let frame = if let Some(ringtones) = &display.ringtones {
         draw_ringtones(ringtones)
     } else if let Screen::Settings(row) = screen {
@@ -673,7 +759,10 @@ const RINGTONES_PT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ringtones-
 fn template(english: &'static [u8], pt: &'static [u8]) -> &'static [u8] {
     if portuguese() { pt } else { english }
 }
-const WARNING: &[u8; 40 * 38 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/crop-warning.rgba"));
+const CROP_WARNING: &[u8; 40 * 38 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/crop-warning.rgba"));
+const ANIMATION_WARNING: &[u8; 40 * 38 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/animation-warning.rgba"));
 const GLYPHS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs.bin"));
 
 const VIEW_TOP: usize = 96;
@@ -736,6 +825,7 @@ fn render(screen: Screen, files: &[Arc<Wallpaper>], active: Option<&str>) -> Arc
                     item,
                     index == selected,
                     wallpaper::is_selected(item, active),
+                    None,
                 );
             } else if index == files.len() {
                 draw_import_tile(&mut row_pixels, x, index == selected);
@@ -1589,8 +1679,23 @@ fn draw_prompt(base: Arc<Frame>, prompt: &Prompt) -> Arc<Frame> {
     finish_frame(pixels)
 }
 
-fn draw_card(pixels: &mut [u8], x: usize, item: &Wallpaper, focused: bool, applied: bool) {
-    photo(pixels, item, x, 0, CARD_WIDTH, CARD_HEIGHT, 16);
+fn draw_card(
+    pixels: &mut [u8],
+    x: usize,
+    item: &Wallpaper,
+    focused: bool,
+    applied: bool,
+    frame: Option<usize>,
+) {
+    let (source, width, height) = match frame {
+        Some(index) => (
+            &item.animation[index].0,
+            crate::import_image::GIF_WIDTH,
+            crate::import_image::GIF_HEIGHT,
+        ),
+        None => (&item.pixels, wallpaper::WIDTH, wallpaper::HEIGHT),
+    };
+    photo(pixels, source, width, height, x);
     for y in 348..CARD_HEIGHT {
         for px in 0..CARD_WIDTH {
             if rounded(px, y, CARD_WIDTH, CARD_HEIGHT, 16) {
@@ -1618,14 +1723,22 @@ fn draw_card(pixels: &mut [u8], x: usize, item: &Wallpaper, focused: bool, appli
             }
         }
     }
-    if item.warning && item.crop.is_none() {
+    let animated = item.animation.len() > 1;
+    for (offset, badge) in [
+        (12, animated.then_some(ANIMATION_WARNING)),
+        (
+            if animated { 60 } else { 12 },
+            (item.warning && item.crop.is_none()).then_some(CROP_WARNING),
+        ),
+    ] {
+        let Some(badge) = badge else { continue };
         for y in 0..38 {
             for px in 0..40 {
                 let src = (y * 40 + px) * 4;
-                let dst = ((y + 12) * WIDTH + x + 12 + px) * 4;
-                let alpha = u16::from(WARNING[src + 3]);
+                let dst = ((y + 12) * WIDTH + x + offset + px) * 4;
+                let alpha = u16::from(badge[src + 3]);
                 for c in 0..3 {
-                    pixels[dst + c] = ((u16::from(WARNING[src + c]) * alpha
+                    pixels[dst + c] = ((u16::from(badge[src + c]) * alpha
                         + u16::from(pixels[dst + c]) * (255 - alpha))
                         / 255) as u8;
                 }
@@ -1739,22 +1852,23 @@ fn put(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
     let offset = (y * WIDTH + x) * 4;
     pixels[offset..offset + 4].copy_from_slice(&color);
 }
-fn photo(pixels: &mut [u8], item: &Wallpaper, x: usize, y: usize, w: usize, h: usize, r: usize) {
-    let source_width = wallpaper::WIDTH.min(w * wallpaper::HEIGHT / h);
-    let source_height = wallpaper::HEIGHT.min(h * wallpaper::WIDTH / w);
+fn photo(pixels: &mut [u8], source: &[u8], width: usize, height: usize, x: usize) {
+    let (w, h) = (CARD_WIDTH, CARD_HEIGHT);
+    let source_width = width.min(w * height / h);
+    let source_height = height.min(h * width / w);
     for py in 0..h {
         for px in 0..w {
-            if !rounded(px, py, w, h, r) {
+            if !rounded(px, py, w, h, 16) {
                 continue;
             }
-            let sx = (wallpaper::WIDTH - source_width) / 2 + px * source_width / w;
-            let sy = (wallpaper::HEIGHT - source_height) / 2 + py * source_height / h;
-            let offset = (sy * wallpaper::WIDTH + sx) * 4;
+            let sx = (width - source_width) / 2 + px * source_width / w;
+            let sy = (height - source_height) / 2 + py * source_height / h;
+            let offset = (sy * width + sx) * 4;
             put(
                 pixels,
                 x + px,
-                y + py,
-                item.pixels[offset..offset + 4].try_into().unwrap(),
+                py,
+                source[offset..offset + 4].try_into().unwrap(),
             );
         }
     }
@@ -2324,8 +2438,14 @@ fn poll_navigation() {
             2 if index / 2 + 1 < count.div_ceil(2) => (index + 2).min(count - 1),
             4 if index % 2 == 1 => index - 1,
             8 if index % 2 == 0 && index + 1 < count => index + 1,
-            _ => continue,
+            _ => index,
         };
+        if next == index {
+            if let Some(preview) = &mut display.preview {
+                preview.update();
+            }
+            continue;
+        }
         show(
             &mut display,
             Screen::Gallery {

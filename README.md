@@ -8,7 +8,7 @@ BetterSettings VI adds a native phone app for managing wallpapers, ringtone
 files, and a small set of phone settings. It is a standalone mod and does not
 require VISE.
 
-**Current version: v0.1.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.1.1** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
 
@@ -55,8 +55,11 @@ On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
 Copy PNG, JPEG or GIF images into `mods/BSVI/Wallpapers`, then reopen the Wallpapers
 gallery to refresh the list. You can also use the gallery's **+** tile to
 import an image from a direct HTTPS image URL. The image is downloaded into the
-wallpapers folder for later use. GIFs loop on the phone home screen and use the
-first frame in the gallery and crop editor. GIFs support up to 240 source
+wallpapers folder for later use. GIFs loop while the phone home screen is active,
+pause inside apps, and preview in the wallpaper gallery while focused. A red
+triangle marks animated wallpapers and a yellow triangle marks images that
+need cropping. The crop editor uses the first frame.
+Playback updates at up to about 15 frames per second. GIFs support up to 240 source
 frames, 4,194,304 canvas pixels and 32 MiB per file. Playback samples up to
 48 frames at 128 × 256 and uses a bounded texture cache. If this cache fills, the wallpaper
 falls back to its first frame until the game is restarted.
@@ -125,7 +128,7 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.1.0/`.
+The script builds the DLL and stages it under `builds/v0.1.1/`.
 
 ## How it works
 

@@ -35,7 +35,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
 
     $source = Join-Path $workspace "target\x86_64-pc-windows-msvc\$Configuration\better_settings_vi.dll"
-    $destinationDirectory = Join-Path $workspace "builds\v0.1.0"
+    $destinationDirectory = Join-Path $workspace "builds\v0.1.1"
     New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
     $destination = Join-Path $destinationDirectory "BetterSettings.dll"
     Copy-Item -LiteralPath $source -Destination $destination -Force

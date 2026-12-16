@@ -88,15 +88,19 @@ for star in range(12):
 save(symbols, "language-symbols")
 
 # Supersample the warning badge so the outline stays readable on the phone.
-badge = Image.new("RGBA",(160,152))
-d = ImageDraw.Draw(badge)
-d.rounded_rectangle((3,7,156,148),radius=31,fill=(21,17,26,225))
 triangle = [(80,25),(30,120),(130,120)]
-d.polygon(triangle,fill="#ff5368")
-d.line(triangle+[triangle[0]],fill="#ffb2bc",width=7,joint="curve")
-d.rounded_rectangle((75,58,85,88),radius=5,fill="#251824")
-d.ellipse((75,97,85,107),fill="#251824")
-save(badge.resize((40,38),Image.Resampling.LANCZOS),"crop-warning")
+for name, fill, outline in [
+    ("crop-warning", "#ffcf40", "#ffe8a0"),
+    ("animation-warning", "#ff5368", "#ffb2bc"),
+]:
+    badge = Image.new("RGBA", (160, 152))
+    d = ImageDraw.Draw(badge)
+    d.rounded_rectangle((3,7,156,148),radius=31,fill=(21,17,26,225))
+    d.polygon(triangle,fill=fill)
+    d.line(triangle+[triangle[0]],fill=outline,width=7,joint="curve")
+    d.rounded_rectangle((75,58,85,88),radius=5,fill="#251824")
+    d.ellipse((75,97,85,107),fill="#251824")
+    save(badge.resize((40,38),Image.Resampling.LANCZOS), name)
 
 atlas = Image.new("L",(224*16,28))
 d = ImageDraw.Draw(atlas)

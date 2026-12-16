@@ -196,6 +196,40 @@ pub const GIF_HEIGHT: usize = 256;
 const GIF_PLAYBACK_FRAMES: u32 = 48;
 pub type GifFrame = (Box<[u8]>, u32);
 
+pub const GIF_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(67);
+
+pub fn gif_frame_at(frames: &[GifFrame], elapsed_ms: u64) -> usize {
+    let cycle: u64 = frames.iter().map(|frame| u64::from(frame.1)).sum();
+    let mut offset = elapsed_ms % cycle;
+    frames
+        .iter()
+        .position(|frame| {
+            let duration = u64::from(frame.1);
+            if offset < duration {
+                return true;
+            }
+            offset -= duration;
+            false
+        })
+        .expect("GIF frame durations cover the cycle")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gif_frame_at;
+
+    #[test]
+    fn gif_timing_keeps_variable_delays_when_updates_skip_frames() {
+        let frames = [40, 40, 160].map(|delay| (Vec::new().into_boxed_slice(), delay));
+        assert_eq!(gif_frame_at(&frames, 0), 0);
+        assert_eq!(gif_frame_at(&frames, 40), 1);
+        assert_eq!(gif_frame_at(&frames, 134), 2);
+        assert_eq!(gif_frame_at(&frames, 239), 2);
+        assert_eq!(gif_frame_at(&frames, 240), 0);
+        assert_eq!(gif_frame_at(&frames, 320), 2);
+    }
+}
+
 pub fn is_gif(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))

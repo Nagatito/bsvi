@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1
+
+- Reduced animated wallpaper updates to about 15 FPS and paused playback while a phone app is open.
+- Added animated previews for the focused wallpaper in the gallery.
+- Used yellow warning triangles for wallpapers that need cropping and red triangles for animated wallpapers.
+
 ## v0.1.0
 
 - Added animated GIF wallpapers and direct HTTPS import for PNG, JPEG and GIF.

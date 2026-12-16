@@ -100,6 +100,7 @@ struct Session {
     prior: Option<Labels>,
     open: bool,
     via_shortcut: bool,
+    native_app: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Labels {
@@ -118,6 +119,7 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
     prior: None,
     open: false,
     via_shortcut: false,
+    native_app: false,
 });
 fn session() -> MutexGuard<'static, Session> {
     SESSION.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,14 +187,17 @@ pub fn publish_unregister(address: usize) {
 
 pub fn track(home: u64, slot: Option<usize>) {
     super::shortcut_probe::track(home);
-    let old = std::mem::replace(
-        &mut *session(),
-        Session {
+    let old = {
+        let mut current = session();
+        let old = *current;
+        *current = Session {
             home,
             slot,
+            native_app: old.home == home && old.native_app,
             ..Default::default()
-        },
-    );
+        };
+        old
+    };
     if old.open {
         crate::frame::close();
     }
@@ -265,11 +270,15 @@ unsafe extern "system" fn field_changed(context: usize) {
         let _ = sync_wallpaper(home, state.slot);
         return;
     }
-    if state.prior.is_none() {
+    if field == Some(home + HOME_INPUTS_FIELD) {
+        match read::<1>(home + HOME_INPUTS_FIELD) {
+            Some([0]) if state.prior.is_some() => release(home),
+            Some([1]) => set_native_app(home, false),
+            _ => {}
+        }
         return;
     }
-    if field == Some(home + 0x48) && read::<1>(home + 0x48) == Some([0]) {
-        release(home);
+    if state.prior.is_none() {
         return;
     }
     if !matches!(field,Some(f) if f==home+0x4c || f==home+0x50 || f==home+0x98) {
@@ -342,8 +351,7 @@ fn number(address: u64) -> Option<u32> {
     read(address).map(u32::from_le_bytes)
 }
 
-fn active_tile(home: u64, index: Option<usize>) -> Option<()> {
-    let index = index?;
+fn home_tile(home: u64, index: usize) -> Option<u64> {
     let class = cell(home)?;
     if number(class + 0x18)? != 0x910D_6A0F {
         return None;
@@ -354,13 +362,32 @@ fn active_tile(home: u64, index: Option<usize>) -> Option<()> {
     }
     let storage = cell(list + 8)?;
     let wrapper = cell(storage + 0x28 + index as u64 * 8)?;
-    let item = cell(wrapper + 8)?;
+    cell(wrapper + 8).filter(|&item| item != 0)
+}
+
+fn active_tile(home: u64, index: Option<usize>) -> Option<()> {
+    let item = home_tile(home, index?)?;
     (number(item + 8)? == APP_ID && number(item + 12)? == LABEL_HASH).then_some(())
 }
 
+const HOME_INPUTS_FIELD: u64 = 0x48;
 const WALLPAPER_FIELD: u64 = 0x58;
 thread_local! {
     static WRITING_WALLPAPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_native_app(home: u64, open: bool) {
+    let mut state = session();
+    if state.home == home {
+        state.native_app = open;
+    }
+}
+
+fn home_accepts_animation(state: Session) -> bool {
+    state.home != 0
+        && !state.open
+        && !state.native_app
+        && read::<1>(state.home + HOME_INPUTS_FIELD) == Some([1])
 }
 
 fn sync_wallpaper(home: u64, slot: Option<usize>) -> Result<(), &'static str> {
@@ -368,7 +395,10 @@ fn sync_wallpaper(home: u64, slot: Option<usize>) -> Result<(), &'static str> {
         return Ok(());
     }
     let selection = wallpaper::selected();
-    if let Some(item) = selection.as_ref().filter(|item| item.animation.len() > 1) {
+    let state = *session();
+    if let Some(item) = selection.as_ref().filter(|item| {
+        item.animation.len() > 1 && state.home == home && home_accepts_animation(state)
+    }) {
         let variant = (home, item.id, wallpaper::settings().blur);
         let frame = {
             let playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,6 +440,12 @@ fn set_wallpaper_frame(
         let ui_lock = image + 0x0AAD_44E0;
         lock(ui_lock);
         let result = (|| {
+            if frame.is_some() {
+                let state = *session();
+                if state.home != home || !home_accepts_animation(state) {
+                    return Ok(());
+                }
+            }
             if slot.is_some() {
                 active_tile(home, slot).ok_or("phone home is no longer active")?;
             } else if cell(home).and_then(|class| number(class + 0x18)) != Some(0x910D_6A0F) {
@@ -456,20 +492,20 @@ fn set_wallpaper_frame(
 #[derive(Default)]
 struct GifPlayback {
     variant: Option<(u64, usize, u8)>,
-    next: Option<std::time::Instant>,
+    started: Option<std::time::Instant>,
     frame: usize,
     stopped: bool,
 }
 static GIF_PLAYBACK: Mutex<GifPlayback> = Mutex::new(GifPlayback {
     variant: None,
-    next: None,
+    started: None,
     frame: 0,
     stopped: false,
 });
 static GIF_TICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn tick_gif() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let now = Instant::now();
     // Hold this gate through publication so overlapping callbacks cannot advance twice.
     let Ok(mut poll) = GIF_TICK.try_lock() else {
@@ -478,9 +514,10 @@ fn tick_gif() {
     if poll.is_some_and(|next| now < next) {
         return;
     }
-    *poll = Some(now + Duration::from_millis(12));
+    // Bound UI rebinding to roughly 15 Hz while keeping the source timing.
+    *poll = Some(now + crate::import_image::GIF_UPDATE_INTERVAL);
     let state = *session();
-    let selection = if state.home != 0 && !state.open && read::<1>(state.home + 0x48) == Some([1]) {
+    let selection = if home_accepts_animation(state) {
         wallpaper::selected().filter(|item| item.animation.len() > 1)
     } else {
         None
@@ -488,7 +525,7 @@ fn tick_gif() {
     let frame = {
         let mut playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(item) = selection.as_ref() else {
-            *playback = GifPlayback::default();
+            playback.started = None;
             return;
         };
         let variant = (state.home, item.id, wallpaper::settings().blur);
@@ -497,21 +534,25 @@ fn tick_gif() {
                 variant: Some(variant),
                 ..Default::default()
             };
-            0
-        } else {
-            if playback.stopped || playback.next.is_none_or(|next| now < next) {
-                return;
-            }
-            (playback.frame + 1) % item.animation.len()
         }
+        if playback.stopped {
+            return;
+        }
+        let elapsed = playback
+            .started
+            .map_or(0, |start| (now - start).as_millis() as u64);
+        let frame = crate::import_image::gif_frame_at(&item.animation, elapsed);
+        if playback.started.is_some() && frame == playback.frame {
+            return;
+        }
+        frame
     };
     let item = selection.as_ref().unwrap();
     match set_wallpaper_frame(state.home, state.slot, Some(item), Some(frame)) {
         Ok(()) => {
             let mut playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
             playback.frame = frame;
-            playback.next =
-                Some(Instant::now() + Duration::from_millis(u64::from(item.animation[frame].1)));
+            playback.started.get_or_insert(now);
         }
         Err(error) => {
             GIF_PLAYBACK
@@ -556,12 +597,15 @@ unsafe extern "system" fn peek(context: usize) {
         cell(address + 8).filter(|record| *record != 0)
     });
     unsafe { original(context) };
-    tick_gif();
-    let Some(record) =
+    if let Some(record) =
         record.filter(|_| result.and_then(read::<1>).is_some_and(|[value]| value != 0))
-    else {
-        return;
-    };
+    {
+        handle_phone_event(record);
+    }
+    tick_gif();
+}
+
+fn handle_phone_event(record: u64) {
     let (Some(kind), Some(index), Some(id)) =
         (number(record), number(record + 4), number(record + 8))
     else {
@@ -674,6 +718,9 @@ unsafe extern "system" fn peek(context: usize) {
         return;
     }
     if kind == FOCUS {
+        if home_tile(home, index as usize).and_then(|item| number(item + 8)) == Some(id) {
+            set_native_app(home, false);
+        }
         super::observer::log_focus(index, id, state.slot);
         if id != APP_ID {
             release(home);
@@ -687,10 +734,14 @@ unsafe extern "system" fn peek(context: usize) {
         session().prior.get_or_insert(previous);
         unsafe { show(home, OURS) }
         super::observer::log_event("Wallpapers selected");
-    } else if kind == SELECT && id == LAUNCH && state.prior.is_some() {
-        consume();
-        if active_tile(home, state.slot).is_some() && crate::frame::open() {
-            session().open = true;
+    } else if kind == SELECT && id == LAUNCH {
+        if state.prior.is_some() {
+            consume();
+            if active_tile(home, state.slot).is_some() && crate::frame::open() {
+                session().open = true;
+            }
+        } else {
+            set_native_app(home, true);
         }
     }
 }

@@ -35,6 +35,7 @@ const PITCH: u32 = WIDTH * 4;
 /// Upload buffers kept alive: a list that copies from one may run a few
 /// frames later (larp keeps 12).
 const MAX_UPLOADS: usize = 384;
+const MAX_PREVIEW_UPLOADS: usize = 128;
 
 /// Method tables whose Barrier slot is ours, and the method each had: the
 /// DLL's own list's, and every other table a list handed to
@@ -289,6 +290,7 @@ unsafe extern "system" fn execute(
 // Each rendered screen gets an immutable upload buffer on first use.
 struct Ring {
     buffers: std::collections::HashMap<u64, ID3D12Resource>,
+    previews: std::collections::HashMap<(usize, usize, bool), ID3D12Resource>,
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
@@ -450,6 +452,55 @@ fn is_screen(texture: &ID3D12Resource) -> bool {
             || d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
 }
 
+fn upload(gl: &ID3D12GraphicsCommandList, pixels: &[u8]) -> Option<ID3D12Resource> {
+    let mut device: Option<ID3D12Device> = None;
+    unsafe { gl.GetDevice(&mut device) }.ok()?;
+    let device = device?;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: pixels.len() as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // The upload is immutable after recording, and the cache owns it for the
+    // rest of the session so queued command lists can safely read it.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+        let buffer = buffer?;
+        let mut mapped: *mut core::ffi::c_void = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut mapped)).ok()?;
+        if mapped.is_null() {
+            buffer.Unmap(0, None);
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped.cast::<u8>(), pixels.len());
+        buffer.Unmap(0, None);
+        Some(buffer)
+    }
+}
+
 /// Records, into the list, the page copied over the screen: target layout ->
 /// copy destination, the copy, back to the target layout. Then the title's
 /// own barrier runs.
@@ -470,8 +521,11 @@ unsafe fn copy_page(
     let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let ring = guard.get_or_insert_with(|| Ring {
         buffers: std::collections::HashMap::new(),
+        previews: std::collections::HashMap::new(),
     });
-    let Some(frame) = app::current() else { return };
+    let Some((frame, preview)) = app::current() else {
+        return;
+    };
     let active = frame.number;
     if !ring.buffers.contains_key(&active) {
         if ring.buffers.len() >= MAX_UPLOADS {
@@ -483,56 +537,17 @@ unsafe fn copy_page(
             }
             return;
         }
-        let mut device: Option<ID3D12Device> = None;
-        if unsafe { gl.GetDevice(&mut device) }.is_err() {
+        let Some(buffer) = upload(gl, &frame.rgba) else {
             return;
-        }
-        let Some(device) = device else { return };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: u64::from(PITCH * HEIGHT),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain resource creation and a persistent map.
-        let buffer = unsafe {
-            if device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .is_err()
-            {
-                return;
-            }
-            let Some(buffer) = buffer else { return };
-            let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
-            if buffer.Map(0, None, Some(&mut p)).is_err() || p.is_null() {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), p.cast::<u8>(), frame.rgba.len());
-            buffer.Unmap(0, None);
-            buffer
         };
         ring.buffers.insert(active, buffer);
     }
+    let preview = preview.as_ref().and_then(|card| {
+        if !ring.previews.contains_key(&card.key) && ring.previews.len() < MAX_PREVIEW_UPLOADS {
+            ring.previews.insert(card.key, upload(gl, &card.rgba)?);
+        }
+        Some((card.origin, ring.previews.get(&card.key)?))
+    });
     let Some(buffer) = ring.buffers.get(&active) else {
         return;
     };
@@ -629,6 +644,39 @@ unsafe fn copy_page(
                 back: 1,
             };
             gl.CopyTextureRegion(&to, left, top, 0, &from, Some(&area));
+        }
+        if let Some(([x, y], buffer)) = preview {
+            let mut overlay = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: app::PREVIEW_WIDTH,
+                            Height: app::PREVIEW_HEIGHT,
+                            Depth: 1,
+                            RowPitch: app::PREVIEW_PITCH,
+                        },
+                    },
+                },
+            };
+            // The overlay overlaps the full-page copy. Order the two writes.
+            original(
+                list,
+                1,
+                &group(&step(
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST,
+                )),
+            );
+            gl.CopyTextureRegion(&to, x, y, 0, &overlay, None);
+            std::mem::ManuallyDrop::drop(&mut overlay.pResource);
         }
         app::copied(frame.number);
         if drawn {
