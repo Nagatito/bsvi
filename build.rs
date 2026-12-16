@@ -1,5 +1,11 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
+    let version = if env::var_os("CARGO_FEATURE_UPDATE_FROM_011").is_some() {
+        "0.1.1"
+    } else {
+        env!("CARGO_PKG_VERSION")
+    };
+    println!("cargo:rustc-env=BSVI_INSTALLED_VERSION={version}");
     let input = "assets/icons/bsvi.png";
     let exporter = "scripts/export_native_icon.py";
     println!("cargo:rerun-if-changed={input}");
@@ -17,7 +23,7 @@ fn main() {
     let status = Command::new("python")
         .args([preview, input])
         .arg(output)
-        .arg(env!("CARGO_PKG_VERSION"))
+        .arg(version)
         .status()
         .expect("start preview exporter");
     assert!(status.success(), "export phone preview");

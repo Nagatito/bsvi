@@ -60,6 +60,7 @@ pub extern "system" fn bsvi_version() -> u32 {
 
 unsafe extern "system" fn initialize_on_worker(module: *mut c_void) -> u32 {
     let dll_path = module_path(module);
+    update::set_dll_path(dll_path.clone());
     wallpaper::set_directory(&dll_path);
     integration::ringtone_trace::set_directory(&dll_path);
     integration::ringtone_native::set_directory(&dll_path);
@@ -180,6 +181,7 @@ mod wallpaper;
 mod import_image;
 
 mod url_import;
+mod update;
 
 mod locale;
 

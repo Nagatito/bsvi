@@ -18,6 +18,7 @@ static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State {
     files: Vec::new(),
+    favorites: Vec::new(),
     profiles: [None, None],
     rotated: [None, None],
     protagonist: None,
@@ -27,6 +28,7 @@ static SCAN: AtomicBool = AtomicBool::new(false);
 
 struct State {
     files: Vec<Arc<Wallpaper>>,
+    favorites: Vec<String>,
     profiles: [Option<Arc<Wallpaper>>; 2],
     rotated: [Option<Arc<Wallpaper>>; 2],
     protagonist: Option<Protagonist>,
@@ -37,13 +39,15 @@ struct State {
 pub struct Settings {
     pub enabled: bool,
     pub blur: u8,
-    pub rotation: bool,
+    pub rotation: Rotation,
+    pub animate_gifs: bool,
 }
 impl Settings {
     const DEFAULT: Self = Self {
         enabled: true,
         blur: 0,
-        rotation: false,
+        rotation: Rotation::Off,
+        animate_gifs: true,
     };
     fn parse(data: &str, fallback: Self) -> Self {
         let mut settings = fallback;
@@ -53,8 +57,11 @@ impl Settings {
                 "wallpapers=off" => settings.enabled = false,
                 "blur=on" => settings.blur = 100,
                 "blur=off" => settings.blur = 0,
-                "rotation=on" => settings.rotation = true,
-                "rotation=off" => settings.rotation = false,
+                "rotation=on" => settings.rotation = Rotation::All,
+                "rotation=off" => settings.rotation = Rotation::Off,
+                "rotation=favorites" => settings.rotation = Rotation::Favorites,
+                "animate_gifs=on" => settings.animate_gifs = true,
+                "animate_gifs=off" => settings.animate_gifs = false,
                 line => {
                     if let Some(value) = line
                         .strip_prefix("blur=")
@@ -68,11 +75,30 @@ impl Settings {
         settings
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotation {
+    Off,
+    All,
+    Favorites,
+}
+impl Rotation {
+    pub const OPTIONS: [Self; 3] = [Self::Off, Self::All, Self::Favorites];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Disabled",
+            Self::All => "All wallpapers",
+            Self::Favorites => "Favorites only",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Setting {
     Wallpapers,
     Blur(u8),
-    Rotation,
+    Rotation(Rotation),
+    AnimateGifs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,20 +167,26 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
     match setting {
         Setting::Wallpapers => next.enabled = !next.enabled,
         Setting::Blur(value) => next.blur = normalize_blur(value),
-        Setting::Rotation => next.rotation = !next.rotation,
+        Setting::Rotation(mode) => next.rotation = mode,
+        Setting::AnimateGifs => next.animate_gifs = !next.animate_gifs,
     }
     if let Some(path) = PATH.get() {
         write_preference(
             &path.with_file_name(settings_name(person)),
             &format!(
-                "wallpapers={}\nblur={}\nrotation={}\n",
+                "wallpapers={}\nblur={}\nrotation={}\nanimate_gifs={}\n",
                 if next.enabled { "on" } else { "off" },
                 next.blur,
-                if next.rotation { "on" } else { "off" }
+                match next.rotation {
+                    Rotation::Off => "off",
+                    Rotation::All => "on",
+                    Rotation::Favorites => "favorites",
+                },
+                if next.animate_gifs { "on" } else { "off" }
             ),
         )?;
     }
-    if next.rotation != state.settings[person.index()].rotation {
+    if next.rotation == Rotation::Off {
         state.rotated[person.index()] = None;
     }
     state.settings[person.index()] = next;
@@ -325,13 +357,17 @@ pub fn load(default_log_path: &Path) {
             let fallback = Settings {
                 enabled,
                 blur: 0,
-                rotation: false,
+                rotation: Rotation::Off,
+                animate_gifs: true,
             };
             std::fs::read_to_string(path.with_file_name(settings_name(person)))
                 .map(|data| Settings::parse(&data, fallback))
                 .unwrap_or(fallback)
         }),
         files: Vec::new(),
+        favorites: std::fs::read_to_string(path.with_file_name("wallpaper-favorites.txt"))
+            .map(|data| data.lines().map(str::to_owned).collect())
+            .unwrap_or_default(),
     };
     refresh();
     let (files, _) = snapshot();
@@ -397,11 +433,17 @@ fn refresh() {
             .then_some(path)
         })
         .collect();
+    let favorites = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .favorites
+        .clone();
     paths.sort_by_cached_key(|path| {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        (
+            !favorites.contains(&format!("file:{filename}")),
+            filename.to_lowercase(),
+        )
     });
     let (old, _) = snapshot();
     if let Some(path) = PATH.get() {
@@ -488,8 +530,18 @@ fn refresh() {
             Err(error) => log_event(&format!("BSVI: skipped {filename} ({error})")),
         }
     }
-    files.sort_by_cached_key(|item| item.preference.to_lowercase());
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).files = files;
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    sort_gallery(&mut files, &state.favorites);
+    state.files = files;
+}
+
+fn sort_gallery(files: &mut [Arc<Wallpaper>], favorites: &[String]) {
+    files.sort_by_cached_key(|item| {
+        (
+            !favorites.contains(&item.preference),
+            item.preference.to_lowercase(),
+        )
+    });
 }
 
 pub fn snapshot() -> (Vec<Arc<Wallpaper>>, Option<String>) {
@@ -504,7 +556,7 @@ pub fn snapshot() -> (Vec<Arc<Wallpaper>>, Option<String>) {
 }
 
 fn active_wallpaper(state: &State, index: usize) -> Option<&Arc<Wallpaper>> {
-    if state.settings[index].rotation {
+    if state.settings[index].rotation != Rotation::Off {
         if let Some(item) = state.rotated[index].as_ref()
             && state
                 .files
@@ -525,24 +577,108 @@ pub fn rotate_on_open() {
         return;
     };
     let index = person.index();
-    if !state.settings[index].enabled || !state.settings[index].rotation || state.files.is_empty() {
+    if !state.settings[index].enabled
+        || state.settings[index].rotation == Rotation::Off
+        || state.files.is_empty()
+    {
         return;
     }
-    let previous = active_wallpaper(&state, index)
-        .and_then(|active| {
-            state
-                .files
-                .iter()
-                .position(|item| item.preference == active.preference)
+    let mut eligible: Vec<_> = state
+        .files
+        .iter()
+        .filter(|item| {
+            state.settings[index].rotation == Rotation::All
+                || state.favorites.contains(&item.preference)
         })
-        .filter(|_| state.files.len() > 1);
-    let eligible = state.files.len() - usize::from(previous.is_some());
-    let random = RandomState::new().hash_one(DRAW.fetch_add(1, Ordering::Relaxed));
-    let mut selected = (random % eligible as u64) as usize;
-    if previous.is_some_and(|previous| selected >= previous) {
-        selected += 1;
+        .collect();
+    if eligible.is_empty() {
+        return;
     }
-    state.rotated[index] = Some(state.files[selected].clone());
+    if eligible.len() > 1
+        && let Some(active) = active_wallpaper(&state, index)
+    {
+        eligible.retain(|item| item.preference != active.preference);
+    }
+    let random = RandomState::new().hash_one(DRAW.fetch_add(1, Ordering::Relaxed));
+    state.rotated[index] = Some(eligible[(random % eligible.len() as u64) as usize].clone());
+}
+
+pub fn is_favorite(item: &Wallpaper) -> bool {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .favorites
+        .contains(&item.preference)
+}
+
+fn save_favorites(favorites: &[String]) -> std::io::Result<()> {
+    if let Some(path) = preference_path("wallpaper-favorites.txt") {
+        write_preference(&path, &favorites.join("\n"))?;
+    }
+    Ok(())
+}
+
+pub fn toggle_favorite(item: &Wallpaper) -> std::io::Result<()> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = state.favorites.clone();
+    if let Some(index) = next.iter().position(|value| value == &item.preference) {
+        next.remove(index);
+    } else {
+        next.push(item.preference.clone());
+    }
+    save_favorites(&next)?;
+    sort_gallery(&mut state.files, &next);
+    state.favorites = next;
+    Ok(())
+}
+
+pub fn delete(item: &Wallpaper) -> std::io::Result<()> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let current = state.files.iter().any(|file| file.id == item.id);
+    let metadata = std::fs::symlink_metadata(&item.source)?;
+    if !current
+        || !metadata.is_file()
+        || metadata
+            .modified()
+            .ok()
+            .map(|modified| (metadata.len(), modified))
+            != item.stamp
+    {
+        return Err(std::io::Error::other(
+            "wallpaper changed since it was opened",
+        ));
+    }
+    std::fs::remove_file(&item.source)?;
+    for person in [Protagonist::Jason, Protagonist::Lucia] {
+        let i = person.index();
+        let is_deleted = |value: &Arc<Wallpaper>| value.preference == item.preference;
+        if state.rotated[i].as_ref().is_some_and(is_deleted) {
+            state.rotated[i] = None;
+            state.profiles[i] = None;
+        } else if state.profiles[i].as_ref().is_some_and(is_deleted) {
+            state.profiles[i] = None;
+        } else {
+            continue;
+        }
+        if let Some(path) = preference_path(person.filename())
+            && let Err(error) = write_preference(&path, "")
+        {
+            log_event(&format!(
+                "BSVI: could not clear wallpaper preference ({error})"
+            ));
+        }
+    }
+    state.files.retain(|file| file.id != item.id);
+    state.favorites.retain(|value| value != &item.preference);
+    if let Err(error) = save_favorites(&state.favorites) {
+        log_event(&format!("BSVI: could not save favorites ({error})"));
+    }
+    match std::fs::remove_file(crop_path(&item.source)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log_event(&format!("BSVI: could not remove crop data ({error})")),
+    }
+    Ok(())
 }
 
 pub fn selected() -> Option<Arc<Wallpaper>> {

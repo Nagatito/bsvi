@@ -110,10 +110,13 @@ fn parse(url: &str) -> Result<(Vec<u16>, u16, Vec<u16>), &'static str> {
     Ok((host, parts.nPort, path))
 }
 
-fn download(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, &'static str> {
+fn with_response<T>(
+    url: &str,
+    redirect_policy: u32,
+    read: impl FnOnce(*mut c_void) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let (host, port, path) = parse(url)?;
     let none = PCWSTR::null();
-    let start = Instant::now();
     unsafe {
         let session = Handle::new(WinHttpOpen(
             w!("BSVI"),
@@ -143,57 +146,89 @@ fn download(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, &'static str> {
         WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes()),
+            Some(&redirect_policy.to_ne_bytes()),
         )
         .map_err(|_| FAILED)?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|_| FAILED)?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| FAILED)?;
-        let number = |header| {
-            let mut value = 0u32;
-            let mut size = 4;
+        read(request.0)
+    }
+}
+
+pub fn redirect_location(url: &str) -> Result<String, &'static str> {
+    with_response(url, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, |request| {
+        let mut location = [0u16; 512];
+        let mut size = size_of_val(&location) as u32;
+        unsafe {
             WinHttpQueryHeaders(
-                request.0,
-                header | WINHTTP_QUERY_FLAG_NUMBER,
-                none,
-                Some((&mut value as *mut u32).cast()),
+                request,
+                WINHTTP_QUERY_LOCATION,
+                PCWSTR::null(),
+                Some(location.as_mut_ptr().cast()),
                 &mut size,
                 std::ptr::null_mut(),
             )
-            .map(|_| value)
-        };
-        if number(WINHTTP_QUERY_STATUS_CODE).ok() != Some(200) {
-            return Err(FAILED);
         }
-        if number(WINHTTP_QUERY_CONTENT_LENGTH).is_ok_and(|n| n as usize > MAX_BYTES) {
-            return Err("Image exceeds 32 MB.");
-        }
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 16 * 1024];
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                return Err("Import cancelled.");
-            }
-            if start.elapsed() > Duration::from_secs(45) {
+        .map_err(|_| FAILED)?;
+        let end = location.iter().position(|&unit| unit == 0).ok_or(FAILED)?;
+        String::from_utf16(&location[..end]).map_err(|_| FAILED)
+    })
+}
+
+fn download(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, &'static str> {
+    let start = Instant::now();
+    with_response(
+        url,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+        |request| unsafe {
+            let none = PCWSTR::null();
+            let number = |header| {
+                let mut value = 0u32;
+                let mut size = 4;
+                WinHttpQueryHeaders(
+                    request,
+                    header | WINHTTP_QUERY_FLAG_NUMBER,
+                    none,
+                    Some((&mut value as *mut u32).cast()),
+                    &mut size,
+                    std::ptr::null_mut(),
+                )
+                .map(|_| value)
+            };
+            if number(WINHTTP_QUERY_STATUS_CODE).ok() != Some(200) {
                 return Err(FAILED);
             }
-            let mut read = 0;
-            WinHttpReadData(
-                request.0,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                &mut read,
-            )
-            .map_err(|_| FAILED)?;
-            if read == 0 {
-                break;
-            }
-            if bytes.len() + read as usize > MAX_BYTES {
+            if number(WINHTTP_QUERY_CONTENT_LENGTH).is_ok_and(|n| n as usize > MAX_BYTES) {
                 return Err("Image exceeds 32 MB.");
             }
-            bytes.extend_from_slice(&buffer[..read as usize]);
-        }
-        Ok(bytes)
-    }
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Import cancelled.");
+                }
+                if start.elapsed() > Duration::from_secs(45) {
+                    return Err(FAILED);
+                }
+                let mut read = 0;
+                WinHttpReadData(
+                    request,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut read,
+                )
+                .map_err(|_| FAILED)?;
+                if read == 0 {
+                    break;
+                }
+                if bytes.len() + read as usize > MAX_BYTES {
+                    return Err("Image exceeds 32 MB.");
+                }
+                bytes.extend_from_slice(&buffer[..read as usize]);
+            }
+            Ok(bytes)
+        },
+    )
 }
 
 fn import(url: &str, cancel: &AtomicBool) -> ResultMessage {

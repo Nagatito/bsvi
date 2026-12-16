@@ -8,7 +8,7 @@ BetterSettings VI adds a native phone app for managing wallpapers, ringtone
 files, and a small set of phone settings. It is a standalone mod and does not
 require VISE.
 
-**Current version: v0.1.1** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.2.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
 
@@ -128,7 +128,7 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.1.1/`.
+The script builds the DLL and stages it under `builds/v0.2.0/`.
 
 ## How it works
 

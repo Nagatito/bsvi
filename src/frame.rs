@@ -2,6 +2,7 @@ use crate::{
     integration::{observer::log_event, ringtone_native, ringtone_preview},
     locale::{portuguese, text as tr},
     phonescreen,
+    update::{self, Status as UpdateStatus},
     wallpaper::{self, Wallpaper},
 };
 use std::{
@@ -18,6 +19,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static SHORTCUT_DISPLAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static COPIED: AtomicBool = AtomicBool::new(false);
+static WALLPAPER_DELETED: AtomicBool = AtomicBool::new(false);
 const WIDTH: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,12 +36,16 @@ struct Display {
     screen: Screen,
     frame: Option<Arc<Frame>>,
     preview: Option<GalleryPreview>,
+    update: UpdateStatus,
+    update_panel: Option<UpdatePanel>,
     refreshing: bool,
     blur_draft: Option<u8>,
     language_focus: Option<usize>,
+    rotation_focus: Option<usize>,
+    wallpaper_error: Option<&'static str>,
     prompt: Option<Prompt>,
     notice: Option<std::time::Instant>,
-    actions: Option<bool>,
+    actions: Option<WallpaperAction>,
     editor: Option<Editor>,
     ringtones: Option<Ringtones>,
 }
@@ -47,15 +53,132 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display {
     screen: Screen::Home,
     frame: None,
     preview: None,
+    update: UpdateStatus::Checking,
+    update_panel: None,
     refreshing: false,
     blur_draft: None,
     language_focus: None,
+    rotation_focus: None,
+    wallpaper_error: None,
     prompt: None,
     notice: None,
     actions: None,
     editor: None,
     ringtones: None,
 });
+
+const UPDATE_LINES: usize = 6;
+
+struct UpdatePanel {
+    tag: String,
+    notes: Vec<String>,
+    pending: Option<Receiver<Option<String>>>,
+    scroll: usize,
+    focus: usize,
+    confirm: bool,
+    install: update::Install,
+}
+
+impl UpdatePanel {
+    fn new(tag: String) -> Self {
+        Self {
+            pending: Some(update::notes(tag.clone())),
+            tag,
+            notes: Vec::new(),
+            scroll: 0,
+            focus: 0,
+            confirm: false,
+            install: update::install_status(),
+        }
+    }
+
+    fn poll(&mut self, pressed: u16) -> bool {
+        let install = match update::install_status() {
+            update::Install::Downloading(percent) => {
+                update::Install::Downloading(percent / 10 * 10)
+            }
+            other => other,
+        };
+        let mut changed = self.install != install;
+        self.install = install;
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                result => {
+                    self.pending = None;
+                    let body = result.ok().flatten();
+                    self.notes = release_lines(
+                        body.as_deref()
+                            .unwrap_or_else(|| tr("Could not load release notes.")),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        let old = (self.focus, self.scroll);
+        if matches!(
+            self.install,
+            update::Install::Idle | update::Install::Failed
+        ) {
+            match pressed {
+                1 if !self.confirm => self.scroll = self.scroll.saturating_sub(1),
+                2 if !self.confirm => {
+                    self.scroll =
+                        (self.scroll + 1).min(self.notes.len().saturating_sub(UPDATE_LINES))
+                }
+                4 => self.focus = 0,
+                8 => self.focus = 1,
+                _ => {}
+            }
+        }
+        changed || old != (self.focus, self.scroll)
+    }
+}
+
+fn release_lines(body: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in body.lines() {
+        let raw = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_start_matches(['-', '*'])
+            .trim_start();
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            if !line.is_empty() {
+                if line.chars().count() + word.chars().count() >= 32 {
+                    lines.push(std::mem::take(&mut line));
+                } else {
+                    line.push(' ');
+                }
+            }
+            for character in word.chars() {
+                if line.chars().count() == 32 {
+                    lines.push(std::mem::take(&mut line));
+                }
+                line.push(character);
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WallpaperAction {
+    Apply,
+    Crop,
+    More,
+    Manage(usize),
+    Delete(bool),
+}
+
+pub fn take_wallpaper_deleted() -> bool {
+    WALLPAPER_DELETED.swap(false, Ordering::AcqRel)
+}
 
 struct Ringtones {
     files: Vec<String>,
@@ -380,7 +503,7 @@ struct GalleryPreview {
 }
 
 pub struct PreviewCard {
-    pub key: (usize, usize, bool),
+    pub key: (usize, usize, bool, bool),
     pub origin: [u32; 2],
     pub rgba: Vec<u8>,
 }
@@ -404,7 +527,12 @@ impl GalleryPreview {
             self.card = None;
             return;
         }
-        let key = (self.item.id, index, self.applied);
+        let key = (
+            self.item.id,
+            index,
+            self.applied,
+            wallpaper::is_favorite(&self.item),
+        );
         if self.card.as_ref().is_some_and(|card| card.key == key) {
             return;
         }
@@ -457,10 +585,15 @@ pub fn open() -> bool {
         log_event("Display not ready");
         return false;
     }
+    update::refresh();
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    display.update = update::status();
+    display.update_panel = None;
     display.screen = Screen::Home;
     display.blur_draft = None;
     display.language_focus = None;
+    display.rotation_focus = None;
+    display.wallpaper_error = None;
     display.prompt = None;
     display.notice = None;
     display.actions = None;
@@ -521,7 +654,10 @@ pub fn copied(_: u64) {
 
 pub fn gallery_selection() -> Option<Arc<Wallpaper>> {
     let display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    if display.prompt.is_some() || display.editor.is_some() || display.actions != Some(false) {
+    if display.prompt.is_some()
+        || display.editor.is_some()
+        || display.actions != Some(WallpaperAction::Apply)
+    {
         return None;
     }
     let Screen::Gallery {
@@ -534,11 +670,15 @@ pub fn gallery_selection() -> Option<Arc<Wallpaper>> {
 }
 
 pub fn settings_selected() -> Option<wallpaper::Setting> {
-    let display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     match display.screen {
         Screen::Settings(0) => Some(wallpaper::Setting::Wallpapers),
-        Screen::Settings(1) => display.blur_draft.map(wallpaper::Setting::Blur),
-        Screen::Settings(2) => Some(wallpaper::Setting::Rotation),
+        Screen::Settings(2) => display.blur_draft.map(wallpaper::Setting::Blur),
+        Screen::Settings(3) => display
+            .rotation_focus
+            .take()
+            .map(|choice| wallpaper::Setting::Rotation(wallpaper::Rotation::OPTIONS[choice])),
+        Screen::Settings(1) => Some(wallpaper::Setting::AnimateGifs),
         _ => None,
     }
 }
@@ -567,6 +707,27 @@ pub fn refresh_gallery() {
 
 pub fn confirm() {
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(panel) = &mut display.update_panel {
+        match panel.install {
+            update::Install::Downloading(_) | update::Install::Ready => display.update_panel = None,
+            _ if panel.confirm => {
+                if panel.focus == 1 {
+                    update::start_install(panel.tag.clone());
+                    panel.install = update::install_status();
+                }
+                panel.confirm = false;
+                panel.focus = 0;
+            }
+            _ if panel.focus == 0 => update::open_release(&panel.tag),
+            _ => {
+                panel.confirm = true;
+                panel.focus = 0;
+            }
+        }
+        let screen = display.screen;
+        show(&mut display, screen, &[], None);
+        return;
+    }
     let (files, active) = wallpaper::snapshot();
     if let Some(editor) = display.editor.as_mut() {
         if editor.image.is_none() || editor.save_requested {
@@ -601,6 +762,11 @@ pub fn confirm() {
     } else {
         match display.screen {
             Screen::Settings(3) => {
+                display.rotation_focus = wallpaper::Rotation::OPTIONS
+                    .iter()
+                    .position(|&mode| mode == wallpaper::settings().rotation);
+            }
+            Screen::Settings(4) => {
                 if let Some(choice) = display.language_focus {
                     match crate::locale::select(choice) {
                         Ok(()) => display.language_focus = None,
@@ -610,6 +776,11 @@ pub fn confirm() {
                     }
                 } else {
                     display.language_focus = Some(crate::locale::choice());
+                }
+            }
+            Screen::Settings(5) => {
+                if let UpdateStatus::Available(tag) = &display.update {
+                    display.update_panel = Some(UpdatePanel::new(tag.clone()));
                 }
             }
             Screen::HomeRingtones if !display.refreshing => {
@@ -626,21 +797,72 @@ pub fn confirm() {
             Screen::Gallery { selected, .. } if selected == files.len() => {
                 display.prompt = Some(Prompt::default())
             }
-            Screen::Gallery { selected, .. } if selected < files.len() => {
-                if display.actions == Some(true) {
-                    let item = files[selected].clone();
-                    display.editor = Some(Editor {
-                        crop: item.crop.unwrap_or_default(),
-                        item,
-                        image: None,
-                        token: Arc::new(()),
-                        save_focused: true,
-                        save_requested: false,
-                        status: None,
-                        next_move: std::time::Instant::now(),
-                    });
-                } else {
-                    display.actions = Some(false);
+            Screen::Gallery { selected, scroll } if selected < files.len() => {
+                match display.actions {
+                    Some(WallpaperAction::Crop) => {
+                        let item = files[selected].clone();
+                        display.editor = Some(Editor {
+                            crop: item.crop.unwrap_or_default(),
+                            item,
+                            image: None,
+                            token: Arc::new(()),
+                            save_focused: true,
+                            save_requested: false,
+                            status: None,
+                            next_move: std::time::Instant::now(),
+                        });
+                    }
+                    Some(WallpaperAction::More) | Some(WallpaperAction::Delete(false)) => {
+                        display.actions = Some(WallpaperAction::Manage(0));
+                    }
+                    Some(WallpaperAction::Manage(0)) => {
+                        if let Err(error) = wallpaper::toggle_favorite(&files[selected]) {
+                            log_event(&format!("BSVI: could not save favorite ({error})"));
+                            display.wallpaper_error = Some("Could not save favorite.");
+                        } else {
+                            let item = &files[selected];
+                            let (files, active) = wallpaper::snapshot();
+                            let selected = files
+                                .iter()
+                                .position(|candidate| Arc::ptr_eq(candidate, item))
+                                .unwrap_or(selected.min(files.len()));
+                            let screen = Screen::Gallery {
+                                selected,
+                                scroll: follow_focus(selected, scroll, files.len() + 1),
+                            };
+                            display.wallpaper_error = None;
+                            show(&mut display, screen, &files, active.as_deref());
+                            return;
+                        }
+                    }
+                    Some(WallpaperAction::Manage(1)) => {
+                        display.actions = Some(WallpaperAction::Delete(false))
+                    }
+                    Some(WallpaperAction::Manage(_)) => {
+                        display.actions = Some(WallpaperAction::More)
+                    }
+                    Some(WallpaperAction::Delete(true)) => {
+                        match wallpaper::delete(&files[selected]) {
+                            Ok(()) => {
+                                WALLPAPER_DELETED.store(true, Ordering::Release);
+                                display.actions = None;
+                                display.screen = Screen::Gallery {
+                                    selected,
+                                    scroll: follow_focus(selected, scroll, files.len()),
+                                };
+                                let (files, active) = wallpaper::snapshot();
+                                let screen = display.screen;
+                                show(&mut display, screen, &files, active.as_deref());
+                                return;
+                            }
+                            Err(error) => {
+                                log_event(&format!("BSVI: could not delete wallpaper ({error})"));
+                                display.actions = Some(WallpaperAction::Manage(1));
+                                display.wallpaper_error = Some("Could not delete wallpaper.");
+                            }
+                        }
+                    }
+                    _ => display.actions = Some(WallpaperAction::Apply),
                 }
             }
             _ => return,
@@ -652,6 +874,17 @@ pub fn confirm() {
 
 pub fn back() -> bool {
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(panel) = &mut display.update_panel {
+        if panel.confirm {
+            panel.confirm = false;
+            panel.focus = 1;
+        } else {
+            display.update_panel = None;
+        }
+        let screen = display.screen;
+        show(&mut display, screen, &[], None);
+        return true;
+    }
     if display
         .editor
         .as_ref()
@@ -662,7 +895,17 @@ pub fn back() -> bool {
     let ringtone_back = display.ringtones.as_mut().is_some_and(|list| {
         list.pending.is_some() || list.trim.take().is_some() || list.actions.take().is_some()
     });
-    let next = if display.language_focus.take().is_some()
+    display.wallpaper_error = None;
+    let nested = match display.actions {
+        Some(WallpaperAction::Delete(_)) => Some(WallpaperAction::Manage(1)),
+        Some(WallpaperAction::Manage(_)) => Some(WallpaperAction::More),
+        _ => None,
+    };
+    let next = if let Some(action) = nested {
+        display.actions = Some(action);
+        display.screen
+    } else if display.language_focus.take().is_some()
+        || display.rotation_focus.take().is_some()
         || ringtone_back
         || display.editor.take().is_some()
         || display.actions.take().is_some()
@@ -696,6 +939,7 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
         && display.actions.is_none()
         && display.prompt.is_none()
         && display.notice.is_none()
+        && wallpaper::settings().animate_gifs
         && let Screen::Gallery { selected, scroll } = screen
         && let Some(item) = files.get(selected).filter(|item| item.animation.len() > 1)
         && let Some(top) = (selected / 2 * ROW_PITCH).checked_sub(scroll)
@@ -714,21 +958,29 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
     let frame = if let Some(ringtones) = &display.ringtones {
         draw_ringtones(ringtones)
     } else if let Screen::Settings(row) = screen {
-        draw_settings(row, display.blur_draft, display.language_focus)
+        draw_settings(
+            row,
+            display.blur_draft,
+            display.language_focus,
+            display.rotation_focus,
+            &display.update,
+        )
     } else {
-        render(screen, files, active)
+        render(screen, files, active, &display.update)
     };
-    display.frame = if let Some(editor) = &display.editor {
+    display.frame = if let Some(update_panel) = &display.update_panel {
+        Some(draw_update_panel(frame, update_panel))
+    } else if let Some(editor) = &display.editor {
         Some(draw_editor(editor))
     } else if let Some(adjust) = display.actions {
         let Screen::Gallery { selected, .. } = screen else {
             return;
         };
-        Some(draw_actions(
+        Some(draw_wallpaper_actions(
             frame,
-            files.get(selected).map_or("", |item| &item.name),
+            files.get(selected).map(Arc::as_ref),
             adjust,
-            false,
+            display.wallpaper_error,
         ))
     } else if let Some(prompt) = &display.prompt {
         Some(draw_prompt(frame, prompt))
@@ -787,15 +1039,26 @@ fn follow_focus(selected: usize, scroll: usize, count: usize) -> usize {
         .min(content_height(count).saturating_sub(VIEW_HEIGHT))
 }
 
-fn render(screen: Screen, files: &[Arc<Wallpaper>], active: Option<&str>) -> Arc<Frame> {
+fn render(
+    screen: Screen,
+    files: &[Arc<Wallpaper>],
+    active: Option<&str>,
+    update: &UpdateStatus,
+) -> Arc<Frame> {
     let Screen::Gallery { selected, scroll } = screen else {
         let pixels = match screen {
-            Screen::Settings(row) => return draw_settings(row, None, None),
             Screen::HomeSettings => template(HOME_SETTINGS, HOME_SETTINGS_PT),
             Screen::HomeRingtones => template(HOME_RINGTONES, HOME_RINGTONES_PT),
             _ => template(HOME, HOME_PT),
         };
-        return finish_frame(pixels.to_vec());
+        let mut pixels = pixels.to_vec();
+        if let UpdateStatus::Available(tag) = update {
+            menu_icon(&mut pixels, 416, 419, 4, LAVENDER);
+            panel(&mut pixels, 245, 140, 244, 38, 12, [123, 78, 174, 255]);
+            let text = format!("↑ {}", release_label(tag));
+            centered_row_text(&mut pixels, 255, 159, 224, &text, 21, [247; 4]);
+        }
+        return finish_frame(pixels);
     };
     let mut pixels = template(GALLERY, GALLERY_PT).to_vec();
     let first_row = scroll / ROW_PITCH;
@@ -1272,7 +1535,7 @@ fn draw_language_select(pixels: &mut [u8], focus: Option<usize>) {
     panel(
         pixels,
         202,
-        454,
+        537,
         275,
         48,
         9,
@@ -1285,7 +1548,7 @@ fn draw_language_select(pixels: &mut [u8], focus: Option<usize>) {
     panel(
         pixels,
         204,
-        456,
+        539,
         271,
         44,
         7,
@@ -1295,24 +1558,14 @@ fn draw_language_select(pixels: &mut [u8], focus: Option<usize>) {
             [32, 33, 42, 255]
         },
     );
-    symbol(pixels, active, 218, 465);
-    language_label(pixels, active, 477);
-    for offset in 0..8 {
-        let y = if focus.is_some() {
-            474 + offset
-        } else {
-            481 - offset
-        };
-        for thickness in 0..2 {
-            put(pixels, 452 - offset, y + thickness, LAVENDER);
-            put(pixels, 452 + offset, y + thickness, LAVENDER);
-        }
-    }
+    symbol(pixels, active, 218, 548);
+    language_label(pixels, active, 560);
+    draw_select_chevron(pixels, 537, focus.is_some());
     let Some(focus) = focus else { return };
-    panel(pixels, 202, 507, 275, 170, 10, [81, 71, 96, 255]);
-    panel(pixels, 203, 508, 273, 168, 9, [35, 36, 45, 255]);
+    panel(pixels, 202, 590, 275, 170, 10, [81, 71, 96, 255]);
+    panel(pixels, 203, 591, 273, 168, 9, [35, 36, 45, 255]);
     for choice in 0..crate::locale::CHOICES {
-        let y = 513 + choice * 52;
+        let y = 596 + choice * 52;
         let color = if choice == focus {
             panel(pixels, 207, y, 265, 51, 7, LAVENDER);
             let color = [51, 43, 67, 255];
@@ -1343,11 +1596,74 @@ fn draw_language_select(pixels: &mut [u8], focus: Option<usize>) {
     }
 }
 
-fn draw_settings(selected: usize, draft: Option<u8>, language_focus: Option<usize>) -> Arc<Frame> {
+fn release_label(tag: &str) -> String {
+    format!("v{} {}", tag.trim_start_matches('v'), tr("available"))
+}
+
+fn centered_row_text(
+    pixels: &mut [u8],
+    x: usize,
+    middle: usize,
+    width: usize,
+    text: &str,
+    size: usize,
+    color: [u8; 4],
+) {
+    if let Some(mask) = crate::unicode_text::mask_sized(text, width, false, size) {
+        let mut rows = mask.chunks_exact(width);
+        let visible = |row: &[u8]| row.iter().any(|&alpha| alpha != 0);
+        if let (Some(first), Some(last)) = (rows.clone().position(visible), rows.rposition(visible))
+        {
+            let ink = &mask[first * width..(last + 1) * width];
+            paint_text_mask(
+                pixels,
+                x,
+                middle.saturating_sub((last - first + 1) / 2),
+                width,
+                ink,
+                color,
+            );
+        }
+    } else {
+        ringtone_text(
+            pixels,
+            x,
+            middle.saturating_sub(14),
+            width,
+            text,
+            color,
+            false,
+        );
+    }
+}
+
+fn menu_icon(pixels: &mut [u8], x: usize, y: usize, index: usize, color: [u8; 4]) {
+    const ICONS: &[u8; 24 * 24 * 5] = include_bytes!(concat!(env!("OUT_DIR"), "/menu-icons.bin"));
+    let start = index * 24 * 24;
+    paint_text_mask(pixels, x, y, 24, &ICONS[start..start + 24 * 24], color);
+}
+
+fn draw_select_chevron(pixels: &mut [u8], top: usize, expanded: bool) {
+    for offset in 0..8 {
+        let y = top + if expanded { 20 + offset } else { 27 - offset };
+        for thickness in 0..2 {
+            put(pixels, 452 - offset, y + thickness, LAVENDER);
+            put(pixels, 452 + offset, y + thickness, LAVENDER);
+        }
+    }
+}
+
+fn draw_settings(
+    selected: usize,
+    draft: Option<u8>,
+    language_focus: Option<usize>,
+    rotation_focus: Option<usize>,
+    update: &UpdateStatus,
+) -> Arc<Frame> {
     let mut pixels = template(SETTINGS, SETTINGS_PT).to_vec();
     let settings = wallpaper::settings();
-    for (index, top) in [141, 224, 307, 442].into_iter().enumerate() {
-        if index == selected && language_focus.is_none() {
+    for (index, top) in [141, 224, 307, 390, 525].into_iter().enumerate() {
+        if index == selected && language_focus.is_none() && rotation_focus.is_none() {
             for y in 0..72 {
                 for x in 0..474 {
                     if rounded(x, y, 474, 72, 13)
@@ -1362,11 +1678,26 @@ fn draw_settings(selected: usize, draft: Option<u8>, language_focus: Option<usiz
                 }
             }
         }
-        if index == 3 {
+        if index == 4 {
             draw_language_select(&mut pixels, language_focus);
             continue;
         }
-        if index == 1 {
+        if index == 3 {
+            panel(&mut pixels, 202, 402, 275, 48, 9, [81, 71, 96, 255]);
+            panel(&mut pixels, 204, 404, 271, 44, 7, [32, 33, 42, 255]);
+            centered_row_text(
+                &mut pixels,
+                216,
+                426,
+                227,
+                tr(settings.rotation.label()),
+                23,
+                [247; 4],
+            );
+            draw_select_chevron(&mut pixels, 402, rotation_focus.is_some());
+            continue;
+        }
+        if index == 2 {
             let value = draft.unwrap_or(settings.blur);
             let length = usize::from(value) * 109 / 100;
             panel(&mut pixels, 309, top + 32, 109, 8, 4, [88, 82, 99, 255]);
@@ -1388,7 +1719,7 @@ fn draw_settings(selected: usize, draft: Option<u8>, language_focus: Option<usiz
         let on = if index == 0 {
             settings.enabled
         } else {
-            settings.rotation
+            settings.animate_gifs
         };
         panel(
             &mut pixels,
@@ -1413,7 +1744,7 @@ fn draw_settings(selected: usize, draft: Option<u8>, language_focus: Option<usiz
             [247; 4],
         );
     }
-    if selected == 1 {
+    if selected == 2 {
         ringtone_text(
             &mut pixels,
             24,
@@ -1424,7 +1755,276 @@ fn draw_settings(selected: usize, draft: Option<u8>, language_focus: Option<usiz
             false,
         );
     }
+    if language_focus.is_none() && rotation_focus.is_none() {
+        let (text, detail, icon, icon_color) = match update {
+            UpdateStatus::Available(tag) => {
+                ("View update", Some(release_label(tag)), "↗", LAVENDER)
+            }
+            UpdateStatus::Current => (
+                "You're on the latest version",
+                Some(format!("v{}", env!("BSVI_INSTALLED_VERSION"))),
+                "✓",
+                [173, 225, 192, 255],
+            ),
+            UpdateStatus::Checking => ("Checking for updates…", None, "⟳", LAVENDER),
+            UpdateStatus::Unavailable => (
+                "Couldn't check for updates",
+                None,
+                "⟳",
+                [156, 144, 175, 255],
+            ),
+        };
+        let focused = selected == 5;
+        panel(
+            &mut pixels,
+            19,
+            608,
+            474,
+            77,
+            13,
+            if focused { [247; 4] } else { [61, 57, 73, 255] },
+        );
+        panel(
+            &mut pixels,
+            22,
+            611,
+            468,
+            71,
+            10,
+            if focused {
+                [51, 43, 67, 255]
+            } else {
+                [38, 38, 48, 255]
+            },
+        );
+        centered_row_text(
+            &mut pixels,
+            38,
+            if detail.is_some() { 634 } else { 646 },
+            380,
+            tr(text),
+            24,
+            [247; 4],
+        );
+        centered_row_text(&mut pixels, 442, 646, 39, icon, 28, icon_color);
+        if let Some(detail) = detail {
+            centered_row_text(&mut pixels, 38, 659, 380, &detail, 20, LAVENDER);
+        }
+    }
+    if let Some(focus) = rotation_focus {
+        panel(&mut pixels, 202, 455, 275, 161, 10, [81, 71, 96, 255]);
+        panel(&mut pixels, 204, 457, 271, 157, 8, [35, 36, 45, 255]);
+        for (index, mode) in wallpaper::Rotation::OPTIONS.into_iter().enumerate() {
+            let y = 461 + index * 50;
+            if index == focus {
+                panel(&mut pixels, 208, y, 263, 48, 7, LAVENDER);
+                panel(&mut pixels, 210, y + 2, 259, 44, 5, [51, 43, 67, 255]);
+            }
+            centered_row_text(
+                &mut pixels,
+                219,
+                y + 24,
+                211,
+                tr(mode.label()),
+                23,
+                [247; 4],
+            );
+            if mode == settings.rotation {
+                centered_row_text(&mut pixels, 441, y + 24, 27, "✓", 24, LAVENDER);
+            }
+        }
+    }
     finish_frame(pixels)
+}
+
+fn draw_update_panel(base: Arc<Frame>, state: &UpdatePanel) -> Arc<Frame> {
+    use update::Install;
+
+    let mut pixels = base.rgba.clone();
+    for pixel in pixels.chunks_exact_mut(4) {
+        for channel in &mut pixel[..3] {
+            *channel /= 2;
+        }
+    }
+    let height = match (state.confirm, state.install) {
+        (true, _) => 274,
+        (_, Install::Downloading(_) | Install::Ready) => 264,
+        _ => 432,
+    };
+    let y = (1024 - height) / 2;
+    panel(&mut pixels, 20, y, 472, height, 16, [102, 84, 128, 255]);
+    panel(
+        &mut pixels,
+        22,
+        y + 2,
+        468,
+        height - 4,
+        14,
+        [39, 37, 53, 255],
+    );
+    let warning = |pixels: &mut [u8], x, top| paint_indicator(pixels, x, top, ANIMATION_WARNING);
+    if state.confirm {
+        warning(&mut pixels, 38, y + 15);
+        centered_row_text(
+            &mut pixels,
+            86,
+            y + 34,
+            382,
+            tr("Experimental update"),
+            27,
+            [247; 4],
+        );
+        ringtone_text(
+            &mut pixels,
+            42,
+            y + 78,
+            428,
+            tr("The update installs after you close"),
+            [247; 4],
+            true,
+        );
+        ringtone_text(
+            &mut pixels,
+            42,
+            y + 110,
+            428,
+            tr("the game. You can also use GitHub."),
+            [247; 4],
+            true,
+        );
+        update_buttons(
+            &mut pixels,
+            y + 183,
+            ["Cancel", "Continue"],
+            state.focus == 1,
+            true,
+        );
+    } else {
+        let title = format!("BetterSettings v{}", state.tag.trim_start_matches('v'));
+        ringtone_text(&mut pixels, 42, y + 20, 428, &title, [247; 4], true);
+        match state.install {
+            Install::Downloading(percent) => {
+                ringtone_text(
+                    &mut pixels,
+                    42,
+                    y + 78,
+                    428,
+                    tr("Downloading update…"),
+                    [247; 4],
+                    true,
+                );
+                panel(&mut pixels, 48, y + 126, 416, 18, 9, [76, 69, 91, 255]);
+                let fill = 416 * usize::from(percent) / 100;
+                if fill > 0 {
+                    panel(&mut pixels, 48, y + 126, fill, 18, 8, LAVENDER);
+                }
+                label(&mut pixels, 256, y + 154, &format!("{percent}%"), 13);
+                ringtone_text(
+                    &mut pixels,
+                    42,
+                    y + 207,
+                    428,
+                    tr("You can keep playing."),
+                    [210, 201, 229, 255],
+                    true,
+                );
+            }
+            Install::Ready => {
+                let message = if cfg!(feature = "simulate-update") {
+                    ["Simulation complete", "No files were changed."]
+                } else {
+                    ["Update ready", "Close the game to install."]
+                };
+                ringtone_text(
+                    &mut pixels,
+                    42,
+                    y + 76,
+                    428,
+                    tr(message[0]),
+                    [173, 225, 192, 255],
+                    true,
+                );
+                ringtone_text(
+                    &mut pixels,
+                    42,
+                    y + 111,
+                    428,
+                    tr(message[1]),
+                    [247; 4],
+                    true,
+                );
+                panel(&mut pixels, 48, y + 175, 416, 63, 12, LAVENDER);
+                panel(&mut pixels, 51, y + 178, 410, 57, 9, [72, 52, 109, 255]);
+                ringtone_text(
+                    &mut pixels,
+                    58,
+                    y + 192,
+                    396,
+                    tr("Back to game"),
+                    [247; 4],
+                    true,
+                );
+            }
+            _ => {
+                let installed = format!("{} v{}", tr("Installed:"), env!("BSVI_INSTALLED_VERSION"));
+                ringtone_text(&mut pixels, 42, y + 57, 428, &installed, LAVENDER, true);
+                let heading = if state.install == Install::Failed {
+                    "Update failed. Try again or use GitHub."
+                } else {
+                    "What's new"
+                };
+                centered_row_text(&mut pixels, 41, y + 108, 430, tr(heading), 22, [247; 4]);
+                panel(&mut pixels, 39, y + 132, 434, 202, 9, [29, 28, 40, 255]);
+                if state.notes.is_empty() {
+                    let text = if state.pending.is_some() {
+                        "Loading release notes…"
+                    } else {
+                        "No release notes."
+                    };
+                    centered_row_text(&mut pixels, 52, y + 154, 394, tr(text), 22, [247; 4]);
+                }
+                for (i, line) in state
+                    .notes
+                    .iter()
+                    .skip(state.scroll)
+                    .take(UPDATE_LINES)
+                    .enumerate()
+                {
+                    centered_row_text(&mut pixels, 52, y + 150 + i * 31, 394, line, 22, [247; 4]);
+                }
+                if state.notes.len() > UPDATE_LINES {
+                    let thumb = (186 * UPDATE_LINES / state.notes.len()).max(18);
+                    let offset = (186 - thumb) * state.scroll / (state.notes.len() - UPDATE_LINES);
+                    panel(&mut pixels, 457, y + 140, 5, 186, 2, [75, 67, 91, 255]);
+                    panel(&mut pixels, 457, y + 140 + offset, 5, thumb, 2, LAVENDER);
+                }
+                update_buttons(
+                    &mut pixels,
+                    y + 348,
+                    ["GitHub", "Update"],
+                    state.focus == 1,
+                    false,
+                );
+            }
+        }
+    }
+    finish_frame(pixels)
+}
+
+fn update_buttons(pixels: &mut [u8], top: usize, labels: [&str; 2], right: bool, warning: bool) {
+    for (index, (x, title)) in [39, 264].into_iter().zip(labels).enumerate() {
+        let focused = (index == 1) == right;
+        let background = match (index == 1 && warning, focused) {
+            (true, true) => [151, 62, 83, 255],
+            (true, false) => [118, 52, 72, 255],
+            (false, true) => [86, 62, 126, 255],
+            (false, false) => [46, 43, 60, 255],
+        };
+        let border = if focused { LAVENDER } else { [81, 71, 96, 255] };
+        panel(pixels, x, top, 209, 62, 11, border);
+        panel(pixels, x + 2, top + 2, 205, 58, 9, background);
+        ringtone_text(pixels, x + 10, top + 17, 189, tr(title), [247; 4], true);
+    }
 }
 
 fn draw_import_tile(pixels: &mut [u8], x: usize, focused: bool) {
@@ -1473,16 +2073,7 @@ fn draw_actions(base: Arc<Frame>, name: &str, adjust: bool, ringtone: bool) -> A
         panel(&mut pixels, 22, y, 468, 62, 12, outline);
         panel(&mut pixels, 24, y + 2, 464, 58, 10, background);
         panel(&mut pixels, 37, y + 10, 42, 42, 21, [28, 26, 37, 255]);
-        if index == 0 {
-            for x in 48..69 {
-                let center = if x < 55 {
-                    y + 31 + (x - 48)
-                } else {
-                    y + 38 - (x - 55)
-                };
-                panel(&mut pixels, x, center, 1, 3, 0, LAVENDER);
-            }
-        } else if ringtone {
+        if index == 1 && ringtone {
             for (offset, height) in [(0, 9), (5, 17), (10, 23), (15, 15), (20, 8)] {
                 panel(
                     &mut pixels,
@@ -1495,14 +2086,142 @@ fn draw_actions(base: Arc<Frame>, name: &str, adjust: bool, ringtone: bool) -> A
                 );
             }
         } else {
-            // A crop glyph made of two overlapping right angles.
-            panel(&mut pixels, 48, y + 19, 3, 20, 0, LAVENDER);
-            panel(&mut pixels, 48, y + 36, 19, 3, 0, LAVENDER);
-            panel(&mut pixels, 52, y + 23, 15, 3, 0, LAVENDER);
-            panel(&mut pixels, 64, y + 23, 3, 20, 0, LAVENDER);
+            original_wallpaper_icon(&mut pixels, y, index);
         }
         let text = tr(title);
         label(&mut pixels, 93 + text.chars().count() * 8, y + 17, text, 22);
+    }
+    finish_frame(pixels)
+}
+
+fn original_wallpaper_icon(pixels: &mut [u8], y: usize, index: usize) {
+    if index == 0 {
+        for x in 48..69 {
+            let center = if x < 55 {
+                y + 31 + (x - 48)
+            } else {
+                y + 38 - (x - 55)
+            };
+            panel(pixels, x, center, 1, 3, 0, LAVENDER);
+        }
+    } else {
+        // A crop glyph made of two overlapping right angles.
+        panel(pixels, 48, y + 19, 3, 20, 0, LAVENDER);
+        panel(pixels, 48, y + 36, 19, 3, 0, LAVENDER);
+        panel(pixels, 52, y + 23, 15, 3, 0, LAVENDER);
+        panel(pixels, 64, y + 23, 3, 20, 0, LAVENDER);
+    }
+}
+
+fn draw_wallpaper_actions(
+    base: Arc<Frame>,
+    item: Option<&Wallpaper>,
+    action: WallpaperAction,
+    error: Option<&str>,
+) -> Arc<Frame> {
+    let mut pixels = base.rgba.clone();
+    let dim = |pixels: &mut [u8]| {
+        for pixel in pixels.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel /= 2;
+            }
+        }
+    };
+    if let WallpaperAction::Delete(focus) = action {
+        dim(&mut pixels);
+        panel(&mut pixels, 16, 385, 480, 236, 15, [52, 47, 69, 255]);
+        ringtone_text(
+            &mut pixels,
+            30,
+            407,
+            452,
+            tr("Delete wallpaper?"),
+            [247; 4],
+            true,
+        );
+        ringtone_text(
+            &mut pixels,
+            30,
+            450,
+            452,
+            tr("The file will be permanently removed."),
+            [211, 201, 224, 255],
+            true,
+        );
+        action_buttons(&mut pixels, 530, ["Cancel", "Delete"], focus);
+        panel(&mut pixels, 265, 533, 222, 61, 10, [118, 52, 72, 255]);
+        label(&mut pixels, 376, 549, tr("Delete"), 13);
+        return finish_frame(pixels);
+    }
+    let manage = matches!(action, WallpaperAction::Manage(_));
+    let (rows, selected, title) = if let WallpaperAction::Manage(selected) = action {
+        dim(&mut pixels);
+        let favorite = if item.is_some_and(wallpaper::is_favorite) {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        };
+        ([favorite, "Delete", "Back"], selected, tr("More options"))
+    } else {
+        (
+            ["Apply", "Adjust crop", "More options"],
+            match action {
+                WallpaperAction::Apply => 0,
+                WallpaperAction::Crop => 1,
+                _ => 2,
+            },
+            item.map_or("", |item| item.name.as_str()),
+        )
+    };
+    panel(&mut pixels, 0, 743, 512, 281, 12, [29, 28, 37, 255]);
+    ringtone_text(
+        &mut pixels,
+        25,
+        755,
+        462,
+        error.map(tr).unwrap_or(title),
+        [247; 4],
+        true,
+    );
+    for (index, text) in rows.into_iter().enumerate() {
+        let y = 798 + index * 71;
+        let focused = index == selected;
+        panel(
+            &mut pixels,
+            22,
+            y,
+            468,
+            62,
+            12,
+            if focused { LAVENDER } else { [79, 75, 92, 255] },
+        );
+        panel(
+            &mut pixels,
+            24,
+            y + 2,
+            464,
+            58,
+            10,
+            if focused {
+                [70, 53, 94, 255]
+            } else {
+                [43, 41, 53, 255]
+            },
+        );
+        panel(&mut pixels, 37, y + 10, 42, 42, 21, [28, 26, 37, 255]);
+        if manage {
+            let color = if index == 1 {
+                [245, 122, 147, 255]
+            } else {
+                LAVENDER
+            };
+            menu_icon(&mut pixels, 46, y + 19, index + 1, color);
+        } else if index < 2 {
+            original_wallpaper_icon(&mut pixels, y, index);
+        } else {
+            menu_icon(&mut pixels, 46, y + 19, 0, LAVENDER);
+        }
+        centered_row_text(&mut pixels, 95, y + 31, 374, tr(text), 24, [247; 4]);
     }
     finish_frame(pixels)
 }
@@ -1723,42 +2442,31 @@ fn draw_card(
             }
         }
     }
-    let animated = item.animation.len() > 1;
-    for (offset, badge) in [
-        (12, animated.then_some(ANIMATION_WARNING)),
-        (
-            if animated { 60 } else { 12 },
-            (item.warning && item.crop.is_none()).then_some(CROP_WARNING),
-        ),
-    ] {
-        let Some(badge) = badge else { continue };
-        for y in 0..38 {
-            for px in 0..40 {
-                let src = (y * 40 + px) * 4;
-                let dst = ((y + 12) * WIDTH + x + offset + px) * 4;
-                let alpha = u16::from(badge[src + 3]);
-                for c in 0..3 {
-                    pixels[dst + c] = ((u16::from(badge[src + c]) * alpha
-                        + u16::from(pixels[dst + c]) * (255 - alpha))
-                        / 255) as u8;
-                }
-            }
-        }
+    let favorite = include_bytes!(concat!(env!("OUT_DIR"), "/favorite-indicator.rgba"));
+    let active = include_bytes!(concat!(env!("OUT_DIR"), "/active-indicator.rgba"));
+    let badges = [
+        (item.animation.len() > 1).then_some(ANIMATION_WARNING),
+        (item.warning && item.crop.is_none()).then_some(CROP_WARNING),
+        wallpaper::is_favorite(item).then_some(favorite),
+    ];
+    for (index, badge) in badges.into_iter().flatten().enumerate() {
+        draw_indicator(pixels, x + 12 + index * 48, badge);
     }
     if applied {
-        for y in 0..30usize {
-            for px in 0..30 {
-                if rounded(px, y, 30, 30, 15) {
-                    let check = ((7..=13).contains(&px) && y.abs_diff(px + 7) < 2)
-                        || ((12..=24).contains(&px) && y.abs_diff(33 - px) < 2);
-                    put(
-                        pixels,
-                        x + CARD_WIDTH - 42 + px,
-                        y + 13,
-                        if check { [255; 4] } else { BACKGROUND },
-                    );
-                }
-            }
+        draw_indicator(pixels, x + CARD_WIDTH - 52, active);
+    }
+}
+
+fn draw_indicator(pixels: &mut [u8], left: usize, badge: &[u8; 40 * 38 * 4]) {
+    paint_indicator(pixels, left, 12, badge);
+}
+
+fn paint_indicator(pixels: &mut [u8], left: usize, top: usize, badge: &[u8; 40 * 38 * 4]) {
+    for (index, rgba) in badge.chunks_exact(4).enumerate() {
+        let dst = ((top + index / 40) * WIDTH + left + index % 40) * 4;
+        let alpha = u16::from(rgba[3]);
+        for (output, &ink) in pixels[dst..dst + 3].iter_mut().zip(rgba) {
+            *output = ((u16::from(ink) * alpha + u16::from(*output) * (255 - alpha)) / 255) as u8;
         }
     }
 }
@@ -1798,7 +2506,7 @@ fn shortcut_frame(selected: bool) -> Arc<Frame> {
                 10 - inset,
                 [255, 255, 255, 255],
             );
-            let label = concat!("better_settings_v", env!("CARGO_PKG_VERSION"));
+            let label = concat!("better_settings_v", env!("BSVI_INSTALLED_VERSION"));
             let label = label.trim_end_matches("-dev");
             if let Some(mask) = crate::unicode_text::mask_sized(label, 379, false, 32) {
                 paint_text_mask(&mut pixels, 44, Y + 9, 379, &mask, [51, 58, 59, 255]);
@@ -2178,6 +2886,27 @@ fn poll_navigation() {
         }
 
         let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let update = update::status();
+        if update != display.update {
+            display.update = update;
+            if display.screen == Screen::Settings(5)
+                && !matches!(display.update, UpdateStatus::Available(_))
+            {
+                display.screen = Screen::Settings(4);
+            }
+            let screen = display.screen;
+            if !display.refreshing
+                && matches!(
+                    screen,
+                    Screen::Home
+                        | Screen::HomeRingtones
+                        | Screen::HomeSettings
+                        | Screen::Settings(_)
+                )
+            {
+                show(&mut display, screen, &[], None);
+            }
+        }
         if display.screen == Screen::Home {
             // Keep the displayed catalog stable between entering and leaving the gallery.
             if wallpaper::take_refresh_request() {
@@ -2266,13 +2995,34 @@ fn poll_navigation() {
             continue;
         }
         tab_was_down = false;
-        if let Some(adjust) = display.actions {
-            let next = match pressed {
-                1 => false,
-                2 => true,
-                _ => adjust,
+        if let Some(action) = display.actions {
+            let step = |index: usize| match pressed {
+                1 => index.saturating_sub(1),
+                2 => (index + 1).min(2),
+                _ => index,
             };
-            if next != adjust {
+            let next = match action {
+                WallpaperAction::Apply | WallpaperAction::Crop | WallpaperAction::More => {
+                    let actions = [
+                        WallpaperAction::Apply,
+                        WallpaperAction::Crop,
+                        WallpaperAction::More,
+                    ];
+                    let index = actions
+                        .iter()
+                        .position(|&entry| entry == action)
+                        .unwrap_or(0);
+                    actions[step(index)]
+                }
+                WallpaperAction::Manage(index) => WallpaperAction::Manage(step(index)),
+                WallpaperAction::Delete(focus) => WallpaperAction::Delete(match pressed {
+                    4 => false,
+                    8 => true,
+                    _ => focus,
+                }),
+            };
+            if next != action {
+                display.wallpaper_error = None;
                 display.actions = Some(next);
                 let screen = display.screen;
                 let (files, active) = wallpaper::snapshot();
@@ -2364,6 +3114,24 @@ fn poll_navigation() {
             continue;
         }
         if let Screen::Settings(row) = display.screen {
+            if let Some(panel) = &mut display.update_panel {
+                if panel.poll(pressed) {
+                    show(&mut display, Screen::Settings(row), &[], None);
+                }
+                continue;
+            }
+            if let Some(focus) = display.rotation_focus {
+                let next = match pressed {
+                    1 => focus.saturating_sub(1),
+                    2 => (focus + 1).min(wallpaper::Rotation::OPTIONS.len() - 1),
+                    _ => focus,
+                };
+                if next != focus {
+                    display.rotation_focus = Some(next);
+                    show(&mut display, Screen::Settings(row), &[], None);
+                }
+                continue;
+            }
             if let Some(focus) = display.language_focus {
                 let next = match pressed {
                     1 => focus.saturating_sub(1),
@@ -2372,17 +3140,27 @@ fn poll_navigation() {
                 };
                 if next != focus {
                     display.language_focus = Some(next);
-                    display.frame = Some(draw_settings(row, display.blur_draft, Some(next)));
+                    display.frame = Some(draw_settings(
+                        row,
+                        display.blur_draft,
+                        Some(next),
+                        None,
+                        &display.update,
+                    ));
                 }
                 continue;
             }
             let next = match pressed {
                 1 => row.saturating_sub(1),
-                2 => (row + 1).min(3),
+                2 => (row + 1).min(if matches!(display.update, UpdateStatus::Available(_)) {
+                    5
+                } else {
+                    4
+                }),
                 _ => row,
             };
             let mut changed = next != row;
-            if row == 1 && matches!(pressed, 4 | 8) {
+            if row == 2 && matches!(pressed, 4 | 8) {
                 let current = display
                     .blur_draft
                     .unwrap_or_else(|| wallpaper::settings().blur);

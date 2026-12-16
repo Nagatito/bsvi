@@ -52,12 +52,13 @@ for pt in (False, True):
 
     canvas,d = screen(settings, centered=True)
     label(d,(25,115),"Papéis de parede" if pt else "Wallpapers",23,"#b8b3c3",anchor="lm")
-    label(d,(25,416),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
+    label(d,(25,499),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
     for top,title in [
         (141,"Usar papéis personalizados" if pt else "Use custom wallpapers"),
-        (224,"Desfocar fundo" if pt else "Blur wallpaper"),
-        (307,"Pap\u00e9is de parede aleat\u00f3rios" if pt else "Random wallpapers"),
-        (442,"Idioma" if pt else "Language"),
+        (224,"Animar GIFs" if pt else "Animate GIFs"),
+        (307,"Desfocar fundo" if pt else "Blur wallpaper"),
+        (390,"Aleat\u00f3rio" if pt else "Random"),
+        (525,"Idioma" if pt else "Language"),
     ]:
         d.rounded_rectangle((19,top,492,top+71),13,fill="#262630",outline="#3d3949",width=2)
         label(d,(38,top+36),title,26,anchor="lm")
@@ -89,18 +90,60 @@ save(symbols, "language-symbols")
 
 # Supersample the warning badge so the outline stays readable on the phone.
 triangle = [(80,25),(30,120),(130,120)]
+def indicator():
+    badge = Image.new("RGBA", (160, 152))
+    ImageDraw.Draw(badge).rounded_rectangle((3,7,156,148),radius=31,fill=(21,17,26,225))
+    return badge
+
+star_points = [(12,2),(15,9),(22,9),(17,14),(19,21),(12,17),(5,21),(7,14),(2,9),(9,9)]
 for name, fill, outline in [
     ("crop-warning", "#ffcf40", "#ffe8a0"),
     ("animation-warning", "#ff5368", "#ffb2bc"),
 ]:
-    badge = Image.new("RGBA", (160, 152))
+    badge = indicator()
     d = ImageDraw.Draw(badge)
-    d.rounded_rectangle((3,7,156,148),radius=31,fill=(21,17,26,225))
     d.polygon(triangle,fill=fill)
     d.line(triangle+[triangle[0]],fill=outline,width=7,joint="curve")
     d.rounded_rectangle((75,58,85,88),radius=5,fill="#251824")
     d.ellipse((75,97,85,107),fill="#251824")
     save(badge.resize((40,38),Image.Resampling.LANCZOS), name)
+
+for name in ("favorite", "active"):
+    badge = indicator()
+    d = ImageDraw.Draw(badge)
+    if name == "favorite":
+        d.polygon([(32 + x * 4, 30 + y * 4) for x, y in star_points], fill="#facc5f")
+    else:
+        d.line([(46,76),(68,96),(112,52)], fill=WHITE, width=12, joint="curve")
+    save(badge.resize((40,38),Image.Resampling.LANCZOS), name + "-indicator")
+
+# Matching line art for the action dock, independent of font metrics.
+icons = Image.new("L", (24, 24 * 5))
+for index in range(5):
+    glyph = Image.new("L", (96, 96))
+    d = ImageDraw.Draw(glyph)
+    def stroke(points):
+        d.line([(x * 4, y * 4) for x, y in points], fill=255, width=10, joint="curve")
+    if index == 0:
+        for x in (5,12,19):
+            d.ellipse((x*4-5,43,x*4+5,53),fill=255)
+    elif index == 1:
+        stroke(star_points + star_points[:1])
+    elif index == 2:
+        stroke([(2,6),(22,6)])
+        stroke([(8,6),(8,3),(16,3),(16,6)])
+        stroke([(5,6),(7,21),(17,21),(19,6)])
+        stroke([(10,10),(10,17)])
+        stroke([(14,10),(14,17)])
+    elif index == 3:
+        stroke([(15,5),(8,12),(15,19)])
+    else:
+        d.arc((12,12,84,84), 195, 350, fill=255, width=9)
+        d.arc((12,12,84,84), 15, 170, fill=255, width=9)
+        stroke([(20,4),(21,10),(16,9)])
+        stroke([(4,20),(3,14),(8,15)])
+    icons.paste(glyph.resize((24,24),Image.Resampling.LANCZOS),(0,index*24))
+(out / "menu-icons.bin").write_bytes(icons.tobytes())
 
 atlas = Image.new("L",(224*16,28))
 d = ImageDraw.Draw(atlas)

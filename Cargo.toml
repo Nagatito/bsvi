@@ -1,6 +1,6 @@
 [package]
 name = "better-settings-vi"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "BetterSettings for the GTA VI phone"
@@ -9,6 +9,10 @@ license = "GPL-3.0-or-later"
 [lib]
 name = "better_settings_vi"
 crate-type = ["cdylib"]
+
+[features]
+simulate-update = []
+update-from-011 = []
 
 [profile.release]
 opt-level = "s"

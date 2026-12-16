@@ -397,7 +397,10 @@ fn sync_wallpaper(home: u64, slot: Option<usize>) -> Result<(), &'static str> {
     let selection = wallpaper::selected();
     let state = *session();
     if let Some(item) = selection.as_ref().filter(|item| {
-        item.animation.len() > 1 && state.home == home && home_accepts_animation(state)
+        item.animation.len() > 1
+            && wallpaper::settings().animate_gifs
+            && state.home == home
+            && home_accepts_animation(state)
     }) {
         let variant = (home, item.id, wallpaper::settings().blur);
         let frame = {
@@ -517,7 +520,7 @@ fn tick_gif() {
     // Bound UI rebinding to roughly 15 Hz while keeping the source timing.
     *poll = Some(now + crate::import_image::GIF_UPDATE_INTERVAL);
     let state = *session();
-    let selection = if home_accepts_animation(state) {
+    let selection = if home_accepts_animation(state) && wallpaper::settings().animate_gifs {
         wallpaper::selected().filter(|item| item.animation.len() > 1)
     } else {
         None
@@ -707,6 +710,13 @@ fn handle_phone_event(record: u64) {
                 }
             } else {
                 crate::frame::confirm();
+                if crate::frame::take_wallpaper_deleted() {
+                    if let Err(error) = sync_wallpaper(home, state.slot) {
+                        super::observer::log_event(&format!(
+                            "BSVI: wallpaper update pending ({error})"
+                        ));
+                    }
+                }
             }
         } else if matches!(kind, FOCUS | LOST | SELECT) {
             consume()

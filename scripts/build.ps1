@@ -1,14 +1,21 @@
 param(
     [ValidateSet("debug", "release")]
-    [string]$Configuration = "release"
+    [string]$Configuration = "release",
+    [switch]$SimulateUpdate,
+    [switch]$TestReleaseUpgrade
 )
 
 $ErrorActionPreference = "Stop"
+if ($SimulateUpdate -and $TestReleaseUpgrade) {
+    throw "Choose either the simulated update or the real release upgrade test."
+}
 $workspace = Split-Path -Parent $PSScriptRoot
 Push-Location $workspace
 try {
     $cargoArguments = @("rustc", "--target", "x86_64-pc-windows-msvc", "--lib")
     if ($Configuration -eq "release") { $cargoArguments += "--release" }
+    if ($SimulateUpdate) { $cargoArguments += @("--features", "simulate-update") }
+    if ($TestReleaseUpgrade) { $cargoArguments += @("--features", "update-from-011") }
     $cargoArguments += @("--", "-C", "target-feature=+crt-static")
     $existingCache = Join-Path $workspace "target\pandamart-cargo"
     $previousCargoHome = $env:CARGO_HOME
@@ -35,7 +42,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
 
     $source = Join-Path $workspace "target\x86_64-pc-windows-msvc\$Configuration\better_settings_vi.dll"
-    $destinationDirectory = Join-Path $workspace "builds\v0.1.1"
+    $destinationDirectory = Join-Path $workspace "builds\v0.2.0"
+    if ($SimulateUpdate) { $destinationDirectory += "-update-test" }
+    if ($TestReleaseUpgrade) { $destinationDirectory = Join-Path $workspace "builds\v0.1.1-to-v0.2.0-test" }
     New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
     $destination = Join-Path $destinationDirectory "BetterSettings.dll"
     Copy-Item -LiteralPath $source -Destination $destination -Force
