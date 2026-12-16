@@ -1,5 +1,7 @@
 # BetterSettings VI (BSVI)
 
+![BetterSettings VI logo beside the wallpaper gallery and ringtone list](assets/readme/banner.png)
+
 **Customize the in-game phone with your own wallpapers and ringtones.**
 
 BetterSettings VI adds a native phone app for managing wallpapers, ringtone
@@ -9,6 +11,8 @@ require VISE.
 **Current version: v0.1.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
+
+![Wallpapers with GIF and HTTPS import support, ringtone previews and trimming, separate settings for Jason and Lucia, and EN and PT-BR support](assets/readme/features.png)
 
 - Use PNG and JPEG wallpapers or animated GIFs. Import files from the mod
   folder or directly from an HTTPS image link.
@@ -26,36 +30,28 @@ require VISE.
 
 | Port / environment | Version tested | Status |
 |---|---:|---|
-| Clancy | 1.9.0 | App and ringtone replacement confirmed by the owner on earlier builds. |
+| Clancy | 1.9.0 | I verified that the app and ringtone replacement worked on earlier builds. |
 | VODKA | 0.7.5 | App, ringtone previews and animated GIF playback confirmed. Ringtone playback in an actual call awaits confirmation. |
 | Other LARP-based forks | Varies | Compatibility varies by build. Ringtone replacement requires compatible audio imports and a recognized game audio archive. |
 | VISE | — | Not required. |
 
-These reports do not guarantee compatibility with every game build or every
+These results do not guarantee compatibility with every game build or every
 fork. Include the port and game versions when reporting a problem.
 
 ## Download and install
 
-Download `BetterSettings-v0.1.0.zip` from
+Download the ZIP package or, when available, `BetterSettings.dll` from
 [GitHub Releases](https://github.com/Nagatito/bsvi/releases).
 
 1. Close the game.
-2. Merge the ZIP's `mods` folder into your loader's installation folder.
-   Keep the `BSVI` folder beside the DLL:
-
-   ```text
-   mods/
-   ├── BetterSettings.dll
-   └── BSVI/
-       ├── bsvi.png
-       ├── Wallpapers/
-       └── Ringtones/
-   ```
-
-3. If upgrading from an older CWVI build, remove the old
-   `CustomWallpapersVI.dll` from the loader's mods folder to avoid loading two
-   versions at once. Keep your `mods/BSVI` content.
+2. Place `BetterSettings.dll` in your loader's `mods` folder. If you downloaded
+   the ZIP, merge its `mods` folder into your loader's installation folder.
+3. If upgrading from CWVI, remove `CustomWallpapersVI.dll` from the loader's
+   mods folder and keep your `mods/BSVI` content.
 4. Start the game, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
+
+On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
+`Wallpapers` and `Ringtones` folders.
 
 ## Add wallpapers
 

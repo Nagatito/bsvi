@@ -43,14 +43,8 @@ try {
     Copy-Item -LiteralPath "licenses/PandaMart-GPL-3.0.txt" -Destination $destinationDirectory -Force
     Copy-Item -LiteralPath "vendor/opus-pure/LICENSE" -Destination (Join-Path $destinationDirectory "opus-pure-LICENSE.txt") -Force
     Copy-Item -LiteralPath "vendor/opus-pure/ATTRIBUTION.md" -Destination (Join-Path $destinationDirectory "opus-pure-ATTRIBUTION.md") -Force
-    $iconSource = Join-Path $workspace "assets\icons\bsvi.png"
-    $assetDirectory = Join-Path $destinationDirectory "BSVI"
-    New-Item -ItemType Directory -Path (Join-Path $assetDirectory "Wallpapers") -Force | Out-Null
-    $iconDestination = Join-Path $assetDirectory "bsvi.png"
-    Copy-Item -LiteralPath $iconSource -Destination $iconDestination -Force
     Get-FileHash -LiteralPath $destination -Algorithm SHA256
     Write-Output "Build staged at $destination"
-    Write-Output "Candidate native icon staged at $iconDestination"
 }
 finally {
     Pop-Location
