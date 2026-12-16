@@ -33,7 +33,6 @@ require VISE.
 | Clancy | 1.9.0 | I verified that the app and ringtone replacement worked on earlier builds. |
 | VODKA | 0.7.5 | App, ringtone previews and animated GIF playback confirmed. Ringtone playback in an actual call awaits confirmation. |
 | Other LARP-based forks | Varies | Compatibility varies by build. Ringtone replacement requires compatible audio imports and a recognized game audio archive. |
-| VISE | — | Not required. |
 
 These results do not guarantee compatibility with every game build or every
 fork. Include the port and game versions when reporting a problem.
