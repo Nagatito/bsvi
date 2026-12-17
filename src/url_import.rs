@@ -267,7 +267,7 @@ fn save_image(directory: &std::path::Path, bytes: Vec<u8>, cancel: &AtomicBool) 
     let result = (|| {
         saved.map_err(|_| "Could not write wallpaper file.")?;
         if extension == "gif" {
-            crate::import_image::gif_frames(&temp, Default::default())
+            crate::import_image::gif_frames(&temp, Default::default(), Default::default())
                 .map_err(|_| "GIF exceeds the animation limits.")?;
         } else {
             crate::import_image::decode(&temp).map_err(|error| {

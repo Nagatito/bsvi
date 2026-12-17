@@ -1,3 +1,4 @@
+use crate::wallpaper::ImageQuality;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::{
@@ -52,14 +53,16 @@ pub struct Image {
     pub height: u32,
 }
 pub fn decode(path: &Path) -> Result<(Box<[u8]>, bool), String> {
-    decode_crop(path, Crop::default())
+    decode_crop(path, Crop::default(), ImageQuality::Standard.still_size())
 }
-pub fn decode_crop(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
-    load_image(path, Some(crop), (256, 512)).map(|(image, warning)| (image.pixels, warning))
+pub fn decode_crop(path: &Path, crop: Crop, size: [u16; 2]) -> Result<(Box<[u8]>, bool), String> {
+    let [width, height] = size.map(u32::from);
+    load_image(path, Some(crop), (width, height)).map(|(image, warning)| (image.pixels, warning))
 }
 pub fn editor_image(path: &Path) -> Result<Image, String> {
     if is_gif(path) {
-        let (mut frames, width, height, _) = compose_gif(path, None, false)?;
+        let (mut frames, width, height, _) =
+            compose_gif(path, None, ImageQuality::Standard, false)?;
         return Ok(Image {
             pixels: frames.remove(0).0,
             width: width as u32,
@@ -72,8 +75,15 @@ pub fn thumbnail(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
     let width = crate::wallpaper::THUMB_WIDTH;
     let height = crate::wallpaper::THUMB_HEIGHT;
     if is_gif(path) {
-        let (pixels, warning) = gif_first_frame(path, crop)?;
-        return Ok((resize_gif_frame(&pixels, width, height), warning));
+        let (pixels, warning) = gif_first_frame(path, crop, ImageQuality::Standard)?;
+        return Ok((
+            resize_gif_frame(
+                &pixels,
+                ImageQuality::Standard.gif_size(),
+                [width as u16, height as u16],
+            ),
+            warning,
+        ));
     }
     load_image(path, Some(crop), (width as u32, height as u32))
         .map(|(image, warning)| (image.pixels, warning))
@@ -202,12 +212,18 @@ unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> u32 {
         1
     }
 }
-pub const GIF_WIDTH: usize = 128;
-pub const GIF_HEIGHT: usize = 256;
 const GIF_PLAYBACK_FRAMES: u32 = 48;
 pub type GifFrame = (Box<[u8]>, u32);
 
-pub const GIF_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(67);
+/// Advance the scheduled deadline without accumulating time lost to render polling.
+pub fn next_gif_tick(
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+    interval: std::time::Duration,
+) -> std::time::Instant {
+    let late = now.saturating_duration_since(deadline).as_nanos() % interval.as_nanos();
+    now + (interval - std::time::Duration::from_nanos(late as u64))
+}
 
 pub fn gif_frame_at(frames: &[GifFrame], elapsed_ms: u64) -> usize {
     let cycle: u64 = frames.iter().map(|frame| u64::from(frame.1)).sum();
@@ -228,6 +244,25 @@ pub fn gif_frame_at(frames: &[GifFrame], elapsed_ms: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::gif_frame_at;
+
+    #[test]
+    fn gif_deadlines_keep_the_selected_cadence_when_polls_are_late() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let interval = Duration::from_millis(40);
+        let next = super::next_gif_tick(start, start, interval);
+        assert_eq!(next, start + Duration::from_millis(40));
+        let late = start + Duration::from_millis(54);
+        assert_eq!(
+            super::next_gif_tick(late, next, interval),
+            start + Duration::from_millis(80)
+        );
+        let much_later = start + Duration::from_millis(146);
+        assert_eq!(
+            super::next_gif_tick(much_later, next, interval),
+            start + Duration::from_millis(160)
+        );
+    }
 
     #[test]
     fn gif_timing_keeps_variable_delays_when_updates_skip_frames() {
@@ -259,21 +294,31 @@ fn gif_value(reader: &IWICMetadataQueryReader, key: PCWSTR) -> Option<u32> {
 }
 
 /// Compose partial GIF frames on the cropped output canvas before publication.
-pub fn gif_frames(path: &Path, crop: Crop) -> Result<(Vec<GifFrame>, bool), String> {
-    compose_gif(path, Some(crop), true).map(|(frames, _, _, warning)| (frames, warning))
+pub fn gif_frames(
+    path: &Path,
+    crop: Crop,
+    quality: ImageQuality,
+) -> Result<(Vec<GifFrame>, bool), String> {
+    compose_gif(path, Some(crop), quality, true).map(|(frames, _, _, warning)| (frames, warning))
 }
 
-pub fn gif_first_frame(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
-    let (mut frames, _, _, warning) = compose_gif(path, Some(crop), false)?;
+pub fn gif_first_frame(
+    path: &Path,
+    crop: Crop,
+    quality: ImageQuality,
+) -> Result<(Box<[u8]>, bool), String> {
+    let (mut frames, _, _, warning) = compose_gif(path, Some(crop), quality, false)?;
     Ok((frames.remove(0).0, warning))
 }
 
-pub fn resize_gif_frame(source: &[u8], width: usize, height: usize) -> Box<[u8]> {
+pub fn resize_gif_frame(source: &[u8], source_size: [u16; 2], size: [u16; 2]) -> Box<[u8]> {
+    let [source_width, source_height] = source_size.map(usize::from);
+    let [width, height] = size.map(usize::from);
     let mut pixels = Vec::with_capacity(width * height * 4);
     for y in 0..height {
-        let row = y * GIF_HEIGHT / height * GIF_WIDTH;
+        let row = y * source_height / height * source_width;
         for x in 0..width {
-            let index = (row + x * GIF_WIDTH / width) * 4;
+            let index = (row + x * source_width / width) * 4;
             pixels.extend_from_slice(&source[index..index + 4]);
         }
     }
@@ -283,6 +328,7 @@ pub fn resize_gif_frame(source: &[u8], width: usize, height: usize) -> Box<[u8]>
 fn compose_gif(
     path: &Path,
     crop: Option<Crop>,
+    quality: ImageQuality,
     animate: bool,
 ) -> Result<(Vec<GifFrame>, usize, usize, bool), String> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
@@ -316,7 +362,10 @@ fn compose_gif(
                 return Err(invalid());
             }
             let ([x, y, w, h], output_width, output_height) = if let Some(crop) = crop {
-                (crop.rectangle(width, height), GIF_WIDTH, GIF_HEIGHT)
+                {
+                    let [out_width, out_height] = quality.gif_size().map(usize::from);
+                    (crop.rectangle(width, height), out_width, out_height)
+                }
             } else {
                 let largest = width.max(height);
                 let scale = largest.min(512);

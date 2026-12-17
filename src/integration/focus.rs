@@ -1,4 +1,4 @@
-use crate::wallpaper::{self, Protagonist};
+use crate::wallpaper::{self, AnimationFps, ImageQuality, Protagonist};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -395,14 +395,18 @@ fn sync_wallpaper(home: u64, slot: Option<usize>) -> Result<(), &'static str> {
         return Ok(());
     }
     let selection = wallpaper::selected();
+    let settings = wallpaper::settings();
     let state = *session();
+    if settings.animation_fps == AnimationFps::Off {
+        *GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner()) = GifPlayback::default();
+    }
     if let Some(item) = selection.as_ref().filter(|item| {
-        item.animation().is_some()
-            && wallpaper::settings().animate_gifs
+        settings.animation_fps != AnimationFps::Off
+            && item.animation(settings.quality).is_some()
             && state.home == home
             && home_accepts_animation(state)
     }) {
-        let variant = (home, item.id, wallpaper::settings().blur);
+        let variant = (home, item.id, settings.blur, settings.quality);
         let frame = {
             let playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
             (playback.variant == Some(variant) && !playback.stopped).then_some(playback.frame)
@@ -430,11 +434,12 @@ fn set_wallpaper_frame(
 ) -> Result<(), &'static str> {
     let image = IMAGE.load(Ordering::Acquire);
     let field = home + WALLPAPER_FIELD;
-    let blur = wallpaper::settings().blur;
+    let settings = wallpaper::settings();
+    let (blur, quality) = (settings.blur, settings.quality);
     if let Some(item) = selection.filter(|_| frame.is_none()) {
-        item.pixels_for(blur)?;
-        if wallpaper::settings().animate_gifs {
-            item.prepare_animation();
+        item.pixels_for(blur, quality)?;
+        if settings.animation_fps != AnimationFps::Off {
+            item.prepare_animation(quality);
         }
     }
     // The same home object owns the grid and wallpaper binding. Validate it
@@ -473,9 +478,9 @@ fn set_wallpaper_frame(
                     return Err("native wallpaper binding is not ready");
                 }
                 if let Some(frame) = frame {
-                    super::picture::register_gif_frame(image, selection, frame, blur)?
+                    super::picture::register_gif_frame(image, selection, frame, blur, quality)?
                 } else {
-                    super::picture::register_wallpaper(image, selection, blur)?
+                    super::picture::register_wallpaper(image, selection, blur, quality)?
                 }
             } else if super::picture::is_bsvi_wallpaper(previous) {
                 native.ok_or("native wallpaper key unavailable")?
@@ -497,7 +502,7 @@ fn set_wallpaper_frame(
 
 #[derive(Default)]
 struct GifPlayback {
-    variant: Option<(u64, usize, u8)>,
+    variant: Option<(u64, usize, u8, ImageQuality)>,
     started: Option<std::time::Instant>,
     frame: usize,
     stopped: bool,
@@ -508,7 +513,7 @@ static GIF_PLAYBACK: Mutex<GifPlayback> = Mutex::new(GifPlayback {
     frame: 0,
     stopped: false,
 });
-static GIF_TICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static GIF_TICK: Mutex<Option<(AnimationFps, std::time::Instant)>> = Mutex::new(None);
 
 fn tick_gif() {
     use std::time::Instant;
@@ -517,11 +522,22 @@ fn tick_gif() {
     let Ok(mut poll) = GIF_TICK.try_lock() else {
         return;
     };
-    if poll.is_some_and(|next| now < next) {
+    let settings = wallpaper::settings();
+    let fps = settings.animation_fps;
+    let deadline = poll
+        .filter(|(previous, _)| *previous == fps)
+        .map_or(now, |(_, next)| next);
+    if now < deadline {
         return;
     }
-    // Bound UI rebinding to roughly 15 Hz while keeping the source timing.
-    *poll = Some(now + crate::import_image::GIF_UPDATE_INTERVAL);
+    // Keep polling random wallpaper changes while GIF animation is disabled.
+    let interval = fps
+        .interval()
+        .unwrap_or(std::time::Duration::from_millis(100));
+    *poll = Some((
+        fps,
+        crate::import_image::next_gif_tick(now, deadline, interval),
+    ));
     let state = *session();
     if home_accepts_animation(state)
         && !swap_in_progress()
@@ -532,19 +548,22 @@ fn tick_gif() {
             "BSVI: random wallpaper could not be bound ({error})"
         ));
     }
-    let selection = if home_accepts_animation(state) && wallpaper::settings().animate_gifs {
+    let selection = if home_accepts_animation(state) && settings.animation_fps != AnimationFps::Off
+    {
         wallpaper::selected()
     } else {
         None
     };
-    let frames = selection.as_ref().and_then(|item| item.animation());
+    let frames = selection
+        .as_ref()
+        .and_then(|item| item.animation(settings.quality));
     let frame = {
         let mut playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
         let (Some(item), Some(frames)) = (selection.as_ref(), frames.as_ref()) else {
             playback.started = None;
             return;
         };
-        let variant = (state.home, item.id, wallpaper::settings().blur);
+        let variant = (state.home, item.id, settings.blur, settings.quality);
         if playback.variant != Some(variant) {
             *playback = GifPlayback {
                 variant: Some(variant),
@@ -709,7 +728,9 @@ fn handle_phone_event(record: u64) {
                     let result = if wallpaper::enabled() {
                         set_wallpaper(home, state.slot, Some(&selection))
                     } else {
-                        selection.pixels_for(0).map(|_| ())
+                        selection
+                            .pixels_for(0, wallpaper::settings().quality)
+                            .map(|_| ())
                     };
                     match result {
                         Ok(()) => {

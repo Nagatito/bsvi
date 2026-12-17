@@ -9,8 +9,6 @@ use std::{
     time::SystemTime,
 };
 
-pub const WIDTH: usize = 256;
-pub const HEIGHT: usize = 512;
 const THUMBNAILS: usize = 32;
 const CACHED_ANIMATIONS: usize = 3;
 type Animation = Arc<[crate::import_image::GifFrame]>;
@@ -52,17 +50,20 @@ pub struct Settings {
     pub enabled: bool,
     pub blur: u8,
     pub rotation: Rotation,
-    pub animate_gifs: bool,
+    pub animation_fps: AnimationFps,
+    pub quality: ImageQuality,
 }
 impl Settings {
     const DEFAULT: Self = Self {
         enabled: true,
         blur: 0,
         rotation: Rotation::Off,
-        animate_gifs: true,
+        animation_fps: AnimationFps::Fps15,
+        quality: ImageQuality::Standard,
     };
     fn parse(data: &str, fallback: Self) -> Self {
         let mut settings = fallback;
+        let mut saved_fps = None;
         for line in data.lines() {
             match line.trim() {
                 "wallpapers=on" => settings.enabled = true,
@@ -72,9 +73,22 @@ impl Settings {
                 "rotation=on" => settings.rotation = Rotation::All,
                 "rotation=off" => settings.rotation = Rotation::Off,
                 "rotation=favorites" => settings.rotation = Rotation::Favorites,
-                "animate_gifs=on" => settings.animate_gifs = true,
-                "animate_gifs=off" => settings.animate_gifs = false,
+                "animate_gifs=on" => settings.animation_fps = AnimationFps::Fps15,
+                "animate_gifs=off" => settings.animation_fps = AnimationFps::Off,
+                "quality=standard" => settings.quality = ImageQuality::Standard,
+                "quality=high" => settings.quality = ImageQuality::High,
                 line => {
+                    if let Some(value) = line
+                        .strip_prefix("animation_fps=")
+                        .and_then(|value| value.parse::<u8>().ok())
+                        .and_then(|fps| {
+                            AnimationFps::OPTIONS
+                                .into_iter()
+                                .find(|mode| *mode as u8 == fps)
+                        })
+                    {
+                        saved_fps = Some(value);
+                    }
                     if let Some(value) = line
                         .strip_prefix("blur=")
                         .and_then(|value| value.parse::<u8>().ok())
@@ -84,9 +98,77 @@ impl Settings {
                 }
             }
         }
+        settings.animation_fps = saved_fps.unwrap_or(settings.animation_fps);
         settings
     }
 }
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AnimationFps {
+    Off = 0,
+    Fps10 = 10,
+    #[default]
+    Fps15 = 15,
+    Fps20 = 20,
+    Fps25 = 25,
+}
+
+impl AnimationFps {
+    pub const OPTIONS: [Self; 5] = [
+        Self::Off,
+        Self::Fps10,
+        Self::Fps15,
+        Self::Fps20,
+        Self::Fps25,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Disabled",
+            Self::Fps10 => "10 FPS",
+            Self::Fps15 => "15 FPS",
+            Self::Fps20 => "20 FPS",
+            Self::Fps25 => "25 FPS",
+        }
+    }
+
+    pub fn interval(self) -> Option<std::time::Duration> {
+        (self != Self::Off)
+            .then(|| std::time::Duration::from_nanos(1_000_000_000u64.div_ceil(self as u64)))
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, Hash, PartialEq, Eq)]
+pub enum ImageQuality {
+    #[default]
+    Standard,
+    High,
+}
+
+impl ImageQuality {
+    pub const OPTIONS: [Self; 2] = [Self::Standard, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+        }
+    }
+
+    pub fn still_size(self) -> [u16; 2] {
+        match self {
+            Self::Standard => [256, 512],
+            Self::High => [512, 1024],
+        }
+    }
+
+    pub fn gif_size(self) -> [u16; 2] {
+        let [width, height] = self.still_size();
+        [width / 2, height / 2]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rotation {
     Off,
@@ -110,7 +192,8 @@ pub enum Setting {
     Wallpapers,
     Blur(u8),
     Rotation(Rotation),
-    AnimateGifs,
+    AnimationFps(AnimationFps),
+    Quality(ImageQuality),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,13 +264,14 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
         Setting::Wallpapers => next.enabled = !next.enabled,
         Setting::Blur(value) => next.blur = normalize_blur(value),
         Setting::Rotation(mode) => next.rotation = mode,
-        Setting::AnimateGifs => next.animate_gifs = !next.animate_gifs,
+        Setting::AnimationFps(value) => next.animation_fps = value,
+        Setting::Quality(value) => next.quality = value,
     }
     if let Some(path) = PATH.get() {
         write_preference(
             &path.with_file_name(settings_name(person)),
             &format!(
-                "wallpapers={}\nblur={}\nrotation={}\nanimate_gifs={}\n",
+                "wallpapers={}\nblur={}\nrotation={}\nanimate_gifs={}\nanimation_fps={}\nquality={}\n",
                 if next.enabled { "on" } else { "off" },
                 next.blur,
                 match next.rotation {
@@ -195,7 +279,16 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
                     Rotation::All => "on",
                     Rotation::Favorites => "favorites",
                 },
-                if next.animate_gifs { "on" } else { "off" }
+                if next.animation_fps == AnimationFps::Off {
+                    "off"
+                } else {
+                    "on"
+                },
+                next.animation_fps as u8,
+                match next.quality {
+                    ImageQuality::Standard => "standard",
+                    ImageQuality::High => "high",
+                },
             ),
         )?;
     }
@@ -235,17 +328,22 @@ pub struct BlurredTexture {
     pub attempted: AtomicBool,
 }
 
+#[derive(Default)]
+pub struct WallpaperTextures {
+    pixels: OnceLock<Result<Box<[u8]>, String>>,
+    pub ready: AtomicBool,
+    pub attempted: AtomicBool,
+    pub blurred: [BlurredTexture; BLUR_LEVELS],
+}
+
 pub struct Wallpaper {
     pub id: usize,
     pub name: String,
-    pixels: OnceLock<Result<Box<[u8]>, String>>,
+    textures: [WallpaperTextures; ImageQuality::OPTIONS.len()],
     pub(crate) preference: String,
     stamp: Option<(u64, SystemTime)>,
     source: PathBuf,
     pub crop: Option<Crop>,
-    pub ready: AtomicBool,
-    pub attempted: AtomicBool,
-    pub blurred: [BlurredTexture; BLUR_LEVELS],
 }
 
 pub struct Thumbnail {
@@ -482,7 +580,7 @@ pub fn load(default_log_path: &Path) {
                 enabled,
                 blur: 0,
                 rotation: Rotation::Off,
-                animate_gifs: true,
+                ..Settings::DEFAULT
             };
             std::fs::read_to_string(path.with_file_name(settings_name(person)))
                 .map(|data| Settings::parse(&data, fallback))
@@ -520,7 +618,7 @@ pub fn load(default_log_path: &Path) {
         }
     }
     for profile in profiles.iter().flatten() {
-        if let Err(error) = profile.base_pixels() {
+        if let Err(error) = profile.base_pixels(ImageQuality::Standard) {
             log_event(&format!(
                 "BSVI: saved wallpaper could not be loaded ({error})"
             ));
@@ -737,12 +835,12 @@ fn prepare_rotation(mut job: RotationJob) {
         };
         let offset = random.hash_one(job.choices.len()) % job.choices.len() as u64;
         let item = job.choices.swap_remove(offset as usize);
-        if item.pixels_for(settings.blur).is_err() {
+        if item.pixels_for(settings.blur, settings.quality).is_err() {
             log_event(&format!("BSVI: skipped unreadable wallpaper {}", item.name));
             continue;
         }
-        if settings.animate_gifs {
-            item.prepare_animation();
+        if settings.animation_fps != AnimationFps::Off {
+            item.prepare_animation(settings.quality);
         }
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = state.settings[index];
@@ -991,10 +1089,7 @@ impl Wallpaper {
             preference,
             stamp,
             crop,
-            pixels: OnceLock::new(),
-            ready: AtomicBool::new(false),
-            attempted: AtomicBool::new(false),
-            blurred: std::array::from_fn(|_| BlurredTexture::default()),
+            textures: std::array::from_fn(|_| WallpaperTextures::default()),
         }
     }
 
@@ -1002,38 +1097,54 @@ impl Wallpaper {
         crate::import_image::is_gif(&self.source)
     }
 
-    fn base_pixels(&self) -> Result<&[u8], &str> {
+    pub fn textures(&self, quality: ImageQuality) -> &WallpaperTextures {
+        &self.textures[quality as usize]
+    }
+
+    fn base_pixels(&self, quality: ImageQuality) -> Result<&[u8], &str> {
         let crop = self.crop.unwrap_or_default();
-        self.pixels
+        let size = quality.still_size();
+        self.textures(quality)
+            .pixels
             .get_or_init(|| {
                 if self.is_gif() {
-                    let (pixels, _) = crate::import_image::gif_first_frame(&self.source, crop)?;
+                    let (pixels, _) =
+                        crate::import_image::gif_first_frame(&self.source, crop, quality)?;
                     Ok(crate::import_image::resize_gif_frame(
-                        &pixels, WIDTH, HEIGHT,
+                        &pixels,
+                        quality.gif_size(),
+                        size,
                     ))
                 } else {
-                    crate::import_image::decode_crop(&self.source, crop).map(|(pixels, _)| pixels)
+                    crate::import_image::decode_crop(&self.source, crop, size)
+                        .map(|(pixels, _)| pixels)
                 }
             })
             .as_deref()
             .map_err(String::as_str)
     }
 
-    pub fn animation(&self) -> Option<Animation> {
-        cached(&ANIMATION_CACHE, self.id).flatten()
+    fn animation_key(&self, quality: ImageQuality) -> usize {
+        self.id * ImageQuality::OPTIONS.len() + quality as usize
     }
 
-    pub fn prepare_animation(&self) -> Option<Animation> {
+    pub fn animation(&self, quality: ImageQuality) -> Option<Animation> {
+        cached(&ANIMATION_CACHE, self.animation_key(quality)).flatten()
+    }
+
+    pub fn prepare_animation(&self, quality: ImageQuality) -> Option<Animation> {
         if !self.is_gif() {
             return None;
         }
-        if let Some(frames) = cached(&ANIMATION_CACHE, self.id) {
+        let key = self.animation_key(quality);
+        if let Some(frames) = cached(&ANIMATION_CACHE, key) {
             return frames;
         }
-        let frames = crate::import_image::gif_frames(&self.source, self.crop.unwrap_or_default())
-            .ok()
-            .and_then(|(frames, _)| (frames.len() > 1).then(|| Arc::from(frames)));
-        insert_cached(&ANIMATION_CACHE, self.id, frames.clone(), CACHED_ANIMATIONS);
+        let frames =
+            crate::import_image::gif_frames(&self.source, self.crop.unwrap_or_default(), quality)
+                .ok()
+                .and_then(|(frames, _)| (frames.len() > 1).then(|| Arc::from(frames)));
+        insert_cached(&ANIMATION_CACHE, key, frames.clone(), CACHED_ANIMATIONS);
         frames
     }
 
@@ -1061,17 +1172,19 @@ impl Wallpaper {
         insert_cached(&THUMBNAIL_CACHE, self.id, result.ok(), THUMBNAILS);
     }
 
-    pub fn pixels_for(&self, blur: u8) -> Result<&[u8], &'static str> {
+    pub fn pixels_for(&self, blur: u8, quality: ImageQuality) -> Result<&[u8], &'static str> {
         let pixels = self
-            .base_pixels()
+            .base_pixels(quality)
             .map_err(|_| "wallpaper could not be decoded")?;
         let step = usize::from(normalize_blur(blur) / BLUR_STEP);
         if step == 0 {
             return Ok(pixels);
         }
-        Ok(self.blurred[step - 1]
+        let [width, height] = quality.still_size().map(usize::from);
+        let radius = (step * (width / 256) * 12).div_ceil(BLUR_LEVELS);
+        Ok(self.textures(quality).blurred[step - 1]
             .pixels
-            .get_or_init(|| blur_image(pixels, WIDTH, HEIGHT, (step * 12).div_ceil(BLUR_LEVELS))))
+            .get_or_init(|| blur_image(pixels, width, height, radius)))
     }
 }
 
@@ -1151,6 +1264,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn animation_fps_migrates_legacy_toggle_and_prefers_the_new_setting() {
+        let parse = |text| Settings::parse(text, Settings::DEFAULT);
+        assert_eq!(parse("").animation_fps, AnimationFps::Fps15);
+        assert_eq!(parse("animate_gifs=off").animation_fps, AnimationFps::Off);
+        let saved = parse("animation_fps=25\nanimate_gifs=off\nquality=high");
+        assert_eq!(saved.animation_fps, AnimationFps::Fps25);
+        assert_eq!(saved.quality, ImageQuality::High);
+        assert_eq!(
+            parse("animation_fps=99\nanimate_gifs=off").animation_fps,
+            AnimationFps::Off
+        );
+        assert_eq!(AnimationFps::Off.interval(), None);
+        assert_eq!(
+            AnimationFps::Fps25.interval(),
+            Some(std::time::Duration::from_millis(40))
+        );
+    }
+
+    #[test]
     fn large_gallery_indexes_all_files_and_opens_past_the_old_session_limit() {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1172,7 +1304,11 @@ mod tests {
         }
         let mut files = catalog(&directory, &[]).unwrap();
         assert_eq!(files.len(), 232);
-        assert!(files.iter().all(|item| item.pixels.get().is_none()));
+        assert!(
+            files
+                .iter()
+                .all(|item| item.textures(ImageQuality::Standard).pixels.get().is_none())
+        );
         let favorites = vec!["file:wallpaper-219.png".to_owned()];
         sort_gallery(&mut files, &favorites);
         assert_eq!(files[0].preference, favorites[0]);
@@ -1197,17 +1333,36 @@ mod tests {
                 item.thumbnail().unwrap().pixels.len(),
                 THUMB_WIDTH * THUMB_HEIGHT * 4
             );
-            assert!(item.pixels.get().is_none());
-            assert_eq!(item.pixels_for(0).unwrap().len(), WIDTH * HEIGHT * 4);
+            assert!(item.textures(ImageQuality::Standard).pixels.get().is_none());
+            assert_eq!(
+                item.pixels_for(0, ImageQuality::Standard).unwrap().len(),
+                256 * 512 * 4
+            );
         }
+        assert_eq!(
+            files[0].pixels_for(0, ImageQuality::High).unwrap().len(),
+            512 * 1024 * 4
+        );
+        assert_eq!(
+            files[0].pixels_for(10, ImageQuality::High).unwrap().len(),
+            512 * 1024 * 4
+        );
         assert!(files[0].needs_thumbnail());
         let animated = files.iter().find(|item| item.is_gif()).unwrap();
         animated.prepare_thumbnail();
         assert!(animated.thumbnail().is_some());
-        assert!(animated.animation().is_none());
-        let frames = animated.prepare_animation().unwrap();
+        assert!(animated.animation(ImageQuality::Standard).is_none());
+        let frames = animated.prepare_animation(ImageQuality::Standard).unwrap();
         assert_eq!(frames.len(), 2);
         assert_ne!(frames[0].0, frames[1].0);
+        assert_eq!(frames[0].0.len(), 128 * 256 * 4);
+        let high = animated.prepare_animation(ImageQuality::High).unwrap();
+        assert_eq!(high[0].0.len(), 256 * 512 * 4);
+        assert_eq!(high[0].1, frames[0].1);
+        assert!(Arc::ptr_eq(
+            &frames,
+            &animated.animation(ImageQuality::Standard).unwrap()
+        ));
 
         let selected = &files[0];
         std::fs::write(crop_path(&selected.source), "700 500 150").unwrap();

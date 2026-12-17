@@ -1,5 +1,6 @@
 use super::observer::cell;
 use super::{hooks::HookSpec, pe_scan};
+use crate::wallpaper::{self, ImageQuality};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13,20 +14,28 @@ fn details(key: u64) -> Option<(u32, u16, u16)> {
             .unwrap_or_else(|e| e.into_inner())
             .get((key - GIF_KEY) as usize)
             .filter(|frame| frame.ready.load(Ordering::Acquire))
-            .map(|_| (GIF_HASH + (key - GIF_KEY) as u32, 128, 256)),
+            .map(|frame| {
+                let [width, height] = frame.variant.3.gif_size();
+                (GIF_HASH + (key - GIF_KEY) as u32, width, height)
+            }),
         _ if is_bsvi_wallpaper(key) => {
             let variant = (key - WALLPAPER_KEY) as usize;
             let id = variant / WALLPAPER_VARIANTS;
-            let level = variant % WALLPAPER_VARIANTS;
+            let quality = ImageQuality::OPTIONS[variant % WALLPAPER_VARIANTS / BLUR_VARIANTS];
+            let level = variant % BLUR_VARIANTS;
             REGISTERED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&id)
                 .filter(|item| {
-                    level == 0 && item.ready.load(Ordering::Acquire)
-                        || level > 0 && item.blurred[level - 1].ready.load(Ordering::Acquire)
+                    let textures = item.textures(quality);
+                    level == 0 && textures.ready.load(Ordering::Acquire)
+                        || level > 0 && textures.blurred[level - 1].ready.load(Ordering::Acquire)
                 })
-                .map(|_| (WALLPAPER_HASH + variant as u32, 256, 512))
+                .map(|_| {
+                    let [width, height] = quality.still_size();
+                    (WALLPAPER_HASH + variant as u32, width, height)
+                })
         }
         _ => None,
     }
@@ -203,8 +212,10 @@ pub fn is_bsvi_wallpaper(key: u64) -> bool {
 const GIF_KEY: u64 = 0x4253_5649_4749_0000;
 const GIF_HASH: u32 = 0x4253_9000;
 const GIF_SLOTS: usize = 128;
+// A full 48-frame high-quality GIF needs 24 MiB of texture pixels.
+const GIF_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 struct GifTexture {
-    variant: (usize, usize, u8),
+    variant: (usize, usize, u8, ImageQuality),
     pixels: Box<[u8]>,
     attempted: AtomicBool,
     ready: AtomicBool,
@@ -217,9 +228,11 @@ pub unsafe fn register_gif_frame(
     wallpaper: &crate::wallpaper::Wallpaper,
     index: usize,
     blur: u8,
+    quality: ImageQuality,
 ) -> Result<u64, &'static str> {
-    use crate::import_image::{GIF_HEIGHT, GIF_WIDTH};
-    let variant = (wallpaper.id, index, blur);
+    let dimensions = quality.gif_size();
+    let [width, height] = dimensions.map(usize::from);
+    let variant = (wallpaper.id, index, blur, quality);
     let (slot, texture) = {
         let mut frames = GIF_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((slot, frame)) = frames
@@ -229,10 +242,13 @@ pub unsafe fn register_gif_frame(
         {
             (slot, frame.clone())
         } else {
-            if frames.len() >= GIF_SLOTS {
+            let bytes_in_use = frames.iter().map(|frame| frame.pixels.len()).sum::<usize>();
+            if frames.len() >= GIF_SLOTS || bytes_in_use + width * height * 4 > GIF_TEXTURE_BYTES {
                 return Err("GIF texture budget reached");
             }
-            let animation = wallpaper.animation().ok_or("GIF animation unavailable")?;
+            let animation = wallpaper
+                .animation(quality)
+                .ok_or("GIF animation unavailable")?;
             let pixels = &animation.get(index).ok_or("missing GIF frame")?.0;
             let texture = std::sync::Arc::new(GifTexture {
                 variant,
@@ -241,9 +257,9 @@ pub unsafe fn register_gif_frame(
                 } else {
                     crate::wallpaper::blur_image(
                         pixels,
-                        GIF_WIDTH,
-                        GIF_HEIGHT,
-                        (usize::from(blur) * 6).div_ceil(100),
+                        width,
+                        height,
+                        (usize::from(blur) * (width / 128) * 6).div_ceil(100),
                     )
                 },
                 attempted: AtomicBool::new(false),
@@ -259,7 +275,7 @@ pub unsafe fn register_gif_frame(
             image,
             GIF_KEY + slot as u64,
             GIF_HASH + slot as u32,
-            [GIF_WIDTH as u16, GIF_HEIGHT as u16],
+            dimensions,
             &texture.pixels,
             &texture.ready,
             &texture.attempted,
@@ -267,7 +283,8 @@ pub unsafe fn register_gif_frame(
     }
 }
 
-const WALLPAPER_VARIANTS: usize = crate::wallpaper::BLUR_LEVELS + 1;
+const BLUR_VARIANTS: usize = wallpaper::BLUR_LEVELS + 1;
+const WALLPAPER_VARIANTS: usize = BLUR_VARIANTS * ImageQuality::OPTIONS.len();
 const WALLPAPER_HASH_SPACE: u32 = 0x0100_0000;
 const WALLPAPER_KEY: u64 = 0x4253_5750_0000_0000;
 const WALLPAPER_HASH: u32 = 0x5300_0000;
@@ -280,28 +297,30 @@ pub unsafe fn register_wallpaper(
     image: usize,
     wallpaper: &std::sync::Arc<crate::wallpaper::Wallpaper>,
     blur: u8,
+    quality: ImageQuality,
 ) -> Result<u64, &'static str> {
-    let level = usize::from(blur / crate::wallpaper::BLUR_STEP);
+    let level = usize::from(blur / wallpaper::BLUR_STEP);
     let variant = wallpaper
         .id
         .checked_mul(WALLPAPER_VARIANTS)
-        .and_then(|value| value.checked_add(level))
+        .and_then(|value| value.checked_add(quality as usize * BLUR_VARIANTS + level))
         .filter(|&value| value < WALLPAPER_HASH_SPACE as usize)
         .ok_or("wallpaper texture identifiers exhausted")? as u32;
     let key = WALLPAPER_KEY + u64::from(variant);
+    let textures = wallpaper.textures(quality);
     let (ready, attempted) = if level > 0 {
-        let texture = &wallpaper.blurred[level - 1];
+        let texture = &textures.blurred[level - 1];
         (&texture.ready, &texture.attempted)
     } else {
-        (&wallpaper.ready, &wallpaper.attempted)
+        (&textures.ready, &textures.attempted)
     };
     let result = unsafe {
         register_texture(
             image,
             key,
             WALLPAPER_HASH + variant,
-            [256, 512],
-            wallpaper.pixels_for(blur)?,
+            quality.still_size(),
+            wallpaper.pixels_for(blur, quality)?,
             ready,
             attempted,
         )

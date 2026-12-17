@@ -3,7 +3,7 @@ use crate::{
     locale::{portuguese, text as tr},
     phonescreen,
     update::{self, Status as UpdateStatus},
-    wallpaper::{self, Wallpaper},
+    wallpaper::{self, AnimationFps, ImageQuality, Wallpaper},
 };
 use std::{
     hash::{Hash, Hasher},
@@ -36,7 +36,7 @@ struct Display {
     screen: Screen,
     frame: Option<Arc<Frame>>,
     preview: Option<GalleryPreview>,
-    preview_attempt: Option<usize>,
+    preview_attempt: Option<(usize, ImageQuality)>,
     media_pending: bool,
     gallery_filter: wallpaper::Filter,
     gallery_header: Option<usize>,
@@ -46,8 +46,7 @@ struct Display {
     update_panel: Option<UpdatePanel>,
     refreshing: bool,
     blur_draft: Option<u8>,
-    language_focus: Option<usize>,
-    rotation_focus: Option<usize>,
+    settings_focus: Option<usize>,
     wallpaper_error: Option<&'static str>,
     prompt: Option<Prompt>,
     notice: Option<std::time::Instant>,
@@ -69,8 +68,7 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display {
     update_panel: None,
     refreshing: false,
     blur_draft: None,
-    language_focus: None,
-    rotation_focus: None,
+    settings_focus: None,
     wallpaper_error: None,
     prompt: None,
     notice: None,
@@ -522,6 +520,8 @@ pub struct Frame {
 struct GalleryPreview {
     item: Arc<Wallpaper>,
     frames: Arc<[crate::import_image::GifFrame]>,
+    quality: ImageQuality,
+    interval: std::time::Duration,
     applied: bool,
     origin: [u32; 2],
     started: std::time::Instant,
@@ -530,7 +530,7 @@ struct GalleryPreview {
 }
 
 pub struct PreviewCard {
-    pub key: (usize, usize, bool, bool),
+    pub key: (usize, usize, bool, bool, ImageQuality),
     pub origin: [u32; 2],
     pub rgba: Vec<u8>,
 }
@@ -545,20 +545,17 @@ impl GalleryPreview {
         if now < self.next {
             return;
         }
-        self.next = now + crate::import_image::GIF_UPDATE_INTERVAL;
+        self.next = crate::import_image::next_gif_tick(now, self.next, self.interval);
         let index = crate::import_image::gif_frame_at(
             &self.frames,
             (now - self.started).as_millis() as u64,
         );
-        if index == 0 {
-            self.card = None;
-            return;
-        }
         let key = (
             self.item.id,
             index,
             self.applied,
             wallpaper::is_favorite(&self.item),
+            self.quality,
         );
         if self.card.as_ref().is_some_and(|card| card.key == key) {
             return;
@@ -570,7 +567,7 @@ impl GalleryPreview {
             &self.item,
             true,
             self.applied,
-            Some(&self.frames[index].0),
+            Some((&self.frames[index].0, self.quality)),
         );
         let mut rgba = vec![0; (PREVIEW_PITCH * PREVIEW_HEIGHT) as usize];
         for (source, target) in row_pixels
@@ -623,8 +620,7 @@ pub fn open() -> bool {
     display.update_panel = None;
     display.screen = Screen::Home;
     display.blur_draft = None;
-    display.language_focus = None;
-    display.rotation_focus = None;
+    display.settings_focus = None;
     display.wallpaper_error = None;
     display.prompt = None;
     display.notice = None;
@@ -710,12 +706,13 @@ pub fn settings_selected() -> Option<wallpaper::Setting> {
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     match display.screen {
         Screen::Settings(0) => Some(wallpaper::Setting::Wallpapers),
-        Screen::Settings(2) => display.blur_draft.map(wallpaper::Setting::Blur),
-        Screen::Settings(3) => display
-            .rotation_focus
-            .take()
-            .map(|choice| wallpaper::Setting::Rotation(wallpaper::Rotation::OPTIONS[choice])),
-        Screen::Settings(1) => Some(wallpaper::Setting::AnimateGifs),
+        Screen::Settings(SETTINGS_BLUR) => display.blur_draft.map(wallpaper::Setting::Blur),
+        Screen::Settings(row) => {
+            let choice = display.settings_focus?;
+            let setting = SettingsSelect::for_row(row)?.wallpaper_setting(choice)?;
+            display.settings_focus = None;
+            Some(setting)
+        }
         _ => None,
     }
 }
@@ -841,21 +838,18 @@ pub fn confirm() {
         }
     } else {
         match display.screen {
-            Screen::Settings(3) => {
-                display.rotation_focus = wallpaper::Rotation::OPTIONS
-                    .iter()
-                    .position(|&mode| mode == wallpaper::settings().rotation);
-            }
-            Screen::Settings(SETTINGS_LANGUAGE) => {
-                if let Some(choice) = display.language_focus {
+            Screen::Settings(row) if let Some(select) = SettingsSelect::for_row(row) => {
+                if select == SettingsSelect::Language
+                    && let Some(choice) = display.settings_focus
+                {
                     match crate::locale::select(choice) {
-                        Ok(()) => display.language_focus = None,
+                        Ok(()) => display.settings_focus = None,
                         Err(error) => {
                             log_event(&format!("BSVI: could not save language ({error})"))
                         }
                     }
                 } else {
-                    display.language_focus = Some(crate::locale::choice());
+                    display.settings_focus = Some(select.active(wallpaper::settings()));
                 }
             }
             Screen::Settings(SETTINGS_UPDATE) => {
@@ -988,8 +982,7 @@ pub fn back() -> bool {
         display.actions = Some(action);
         display.screen
     } else if display.gallery_menu.take().is_some()
-        || display.language_focus.take().is_some()
-        || display.rotation_focus.take().is_some()
+        || display.settings_focus.take().is_some()
         || ringtone_back
         || display.editor.take().is_some()
         || display.actions.take().is_some()
@@ -1022,9 +1015,9 @@ pub fn back() -> bool {
 
 fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active: Option<&str>) {
     display.screen = screen;
-    if gallery_preview_target(display, files)
-        .is_none_or(|item| display.preview_attempt != Some(item.id))
-    {
+    if gallery_preview_target(display, files).is_none_or(|item| {
+        display.preview_attempt != Some((item.id, wallpaper::settings().quality))
+    }) {
         display.preview = None;
         display.preview_attempt = None;
     }
@@ -1034,8 +1027,7 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
         draw_settings(
             row,
             display.blur_draft,
-            display.language_focus,
-            display.rotation_focus,
+            display.settings_focus,
             &display.update,
         )
     } else {
@@ -1178,7 +1170,7 @@ fn gallery_preview_target<'a>(
             && display.gallery_header.is_none()
             && display.gallery_menu.is_none()
             && !display.refreshing
-            && wallpaper::settings().animate_gifs
+            && wallpaper::settings().animation_fps != AnimationFps::Off
     })
 }
 
@@ -1701,13 +1693,89 @@ fn paint_text_mask(
     }
 }
 
-const SETTINGS_PREVIEW: usize = 4;
-const SETTINGS_LANGUAGE: usize = 5;
-const SETTINGS_UPDATE: usize = 6;
+const SETTINGS_FPS: usize = 1;
+const SETTINGS_QUALITY: usize = 2;
+const SETTINGS_BLUR: usize = 3;
+const SETTINGS_RANDOM: usize = 4;
+const SETTINGS_PREVIEW: usize = 5;
+const SETTINGS_LANGUAGE: usize = 6;
+const SETTINGS_UPDATE: usize = 7;
 
-fn draw_language_select(pixels: &mut [u8], top: usize, focus: Option<usize>) {
-    const SYMBOLS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/language-symbols.rgba"));
-    let symbol = |pixels: &mut [u8], choice: usize, x: usize, y: usize| {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSelect {
+    Fps,
+    Quality,
+    Random,
+    Language,
+}
+
+impl SettingsSelect {
+    fn for_row(row: usize) -> Option<Self> {
+        match row {
+            SETTINGS_FPS => Some(Self::Fps),
+            SETTINGS_QUALITY => Some(Self::Quality),
+            SETTINGS_RANDOM => Some(Self::Random),
+            SETTINGS_LANGUAGE => Some(Self::Language),
+            _ => None,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Fps => AnimationFps::OPTIONS.len(),
+            Self::Quality => ImageQuality::OPTIONS.len(),
+            Self::Random => wallpaper::Rotation::OPTIONS.len(),
+            Self::Language => crate::locale::CHOICES,
+        }
+    }
+
+    fn active(self, settings: wallpaper::Settings) -> usize {
+        match self {
+            Self::Fps => AnimationFps::OPTIONS
+                .iter()
+                .position(|&value| value == settings.animation_fps)
+                .unwrap_or(0),
+            Self::Quality => settings.quality as usize,
+            Self::Random => wallpaper::Rotation::OPTIONS
+                .iter()
+                .position(|&value| value == settings.rotation)
+                .unwrap_or(0),
+            Self::Language => crate::locale::choice(),
+        }
+    }
+
+    fn label(self, option: usize) -> &'static str {
+        match self {
+            Self::Fps => tr(AnimationFps::OPTIONS[option].label()),
+            Self::Quality => tr(ImageQuality::OPTIONS[option].label()),
+            Self::Random => tr(wallpaper::Rotation::OPTIONS[option].label()),
+            Self::Language => crate::locale::name(option),
+        }
+    }
+
+    fn wallpaper_setting(self, choice: usize) -> Option<wallpaper::Setting> {
+        use wallpaper::Setting;
+        match self {
+            Self::Fps => AnimationFps::OPTIONS
+                .get(choice)
+                .copied()
+                .map(Setting::AnimationFps),
+            Self::Quality => ImageQuality::OPTIONS
+                .get(choice)
+                .copied()
+                .map(Setting::Quality),
+            Self::Random => wallpaper::Rotation::OPTIONS
+                .get(choice)
+                .copied()
+                .map(Setting::Rotation),
+            Self::Language => None,
+        }
+    }
+}
+
+fn draw_select_option(pixels: &mut [u8], menu: SettingsSelect, choice: usize, center: usize) {
+    let (left, width) = if menu == SettingsSelect::Language {
+        const SYMBOLS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/language-symbols.rgba"));
         let start = choice * 32 * 24 * 4;
         for (index, rgba) in SYMBOLS[start..start + 32 * 24 * 4]
             .chunks_exact(4)
@@ -1716,80 +1784,72 @@ fn draw_language_select(pixels: &mut [u8], top: usize, focus: Option<usize>) {
             if rgba[3] != 0 {
                 put(
                     pixels,
-                    x + index % 32,
-                    y + index / 32,
+                    218 + index % 32,
+                    center - 12 + index / 32,
                     rgba.try_into().unwrap(),
                 );
             }
         }
+        (263, 173)
+    } else {
+        (276, 156)
     };
-    let language_label = |pixels: &mut [u8], choice: usize, center: usize| {
-        let name = crate::locale::name(choice);
-        if let Some(mask) = crate::unicode_text::mask_sized(name, 178, false, 21) {
-            let mut rows = mask.chunks_exact(178);
-            let visible = |row: &[u8]| row.iter().any(|&alpha| alpha != 0);
-            if let (Some(top), Some(bottom)) =
-                (rows.clone().position(visible), rows.rposition(visible))
-            {
-                let glyphs = &mask[top * 178..(bottom + 1) * 178];
-                paint_text_mask(
-                    pixels,
-                    263,
-                    center - (bottom - top + 1) / 2,
-                    178,
-                    glyphs,
-                    [247; 4],
-                );
-            }
-        } else {
-            ringtone_text(pixels, 263, center - 14, 178, name, [247; 4], false);
-        }
+    centered_row_text(
+        pixels,
+        left,
+        center,
+        width,
+        menu.label(choice),
+        21,
+        [247; 4],
+    );
+}
+
+fn draw_settings_select(
+    pixels: &mut [u8],
+    menu: SettingsSelect,
+    top: usize,
+    active: usize,
+    focus: Option<usize>,
+) {
+    let (outline, fill) = if focus.is_some() {
+        (LAVENDER, [51, 43, 67, 255])
+    } else {
+        ([81, 71, 96, 255], [32, 33, 42, 255])
     };
-    let active = crate::locale::choice();
-    panel(
-        pixels,
-        202,
-        top + 12,
-        275,
-        48,
-        9,
-        if focus.is_some() {
-            LAVENDER
-        } else {
-            [81, 71, 96, 255]
-        },
-    );
-    panel(
-        pixels,
-        204,
-        top + 14,
-        271,
-        44,
-        7,
-        if focus.is_some() {
-            [51, 43, 67, 255]
-        } else {
-            [32, 33, 42, 255]
-        },
-    );
-    symbol(pixels, active, 218, top + 23);
-    language_label(pixels, active, top + 35);
+    let left = if menu == SettingsSelect::Language {
+        202
+    } else {
+        260
+    };
+    let width = 477 - left;
+    panel(pixels, left, top + 12, width, 48, 9, outline);
+    panel(pixels, left + 2, top + 14, width - 4, 44, 7, fill);
+    draw_select_option(pixels, menu, active, top + 35);
     draw_select_chevron(pixels, top + 12, focus.is_some());
     let Some(focus) = focus else { return };
-    panel(pixels, 202, top + 65, 275, 170, 10, [81, 71, 96, 255]);
-    panel(pixels, 203, top + 66, 273, 168, 9, [35, 36, 45, 255]);
-    for choice in 0..crate::locale::CHOICES {
+    let height = 14 + menu.len() * 52;
+    panel(pixels, left, top + 65, width, height, 10, [81, 71, 96, 255]);
+    panel(
+        pixels,
+        left + 1,
+        top + 66,
+        width - 2,
+        height - 2,
+        9,
+        [35, 36, 45, 255],
+    );
+    for choice in 0..menu.len() {
         let y = top + 71 + choice * 52;
         let color = if choice == focus {
-            panel(pixels, 207, y, 265, 51, 7, LAVENDER);
+            panel(pixels, left + 5, y, width - 10, 51, 7, LAVENDER);
             let color = [51, 43, 67, 255];
-            panel(pixels, 209, y + 2, 261, 47, 5, color);
+            panel(pixels, left + 7, y + 2, width - 14, 47, 5, color);
             color
         } else {
             [35, 36, 45, 255]
         };
-        symbol(pixels, choice, 218, y + 13);
-        language_label(pixels, choice, y + 25);
+        draw_select_option(pixels, menu, choice, y + 25);
         panel(
             pixels,
             443,
@@ -1878,30 +1938,37 @@ fn draw_settings_slider(pixels: &mut [u8], x: usize, y: usize, width: usize, val
 
 fn draw_preview_volume(pixels: &mut [u8], focused: bool, volume: u8) {
     let outline = if focused { LAVENDER } else { [61, 57, 73, 255] };
-    panel(pixels, 19, 525, 474, 82, 13, outline);
-    panel(pixels, 22, 528, 468, 76, 10, [38, 38, 48, 255]);
-    centered_row_text(pixels, 38, 548, 341, tr("Preview volume"), 25, [247; 4]);
-    ringtone_text(pixels, 386, 535, 89, &format!("{volume}%"), [247; 4], true);
-    draw_settings_slider(pixels, 42, 582, 423, volume);
+    panel(pixels, 19, 608, 474, 82, 13, outline);
+    panel(pixels, 22, 611, 468, 76, 10, [38, 38, 48, 255]);
+    centered_row_text(pixels, 38, 631, 341, tr("Preview volume"), 25, [247; 4]);
+    ringtone_text(pixels, 386, 618, 89, &format!("{volume}%"), [247; 4], true);
+    draw_settings_slider(pixels, 42, 665, 423, volume);
 }
 
 fn draw_settings(
     selected: usize,
     draft: Option<u8>,
-    language_focus: Option<usize>,
-    rotation_focus: Option<usize>,
+    focus: Option<usize>,
     update: &UpdateStatus,
 ) -> Arc<Frame> {
     let mut pixels = template(SETTINGS, SETTINGS_PT).to_vec();
     let settings = wallpaper::settings();
-    let dropdown_open = language_focus.is_some() || rotation_focus.is_some();
+    let dropdown_open = focus.is_some();
+    let mut expanded = None;
     draw_preview_volume(
         &mut pixels,
         selected == SETTINGS_PREVIEW && !dropdown_open,
         ringtone_preview::volume(),
     );
-    for (index, top) in [(0, 141), (1, 224), (2, 307), (3, 390), (SETTINGS_LANGUAGE, 650)] {
-        if index == selected && language_focus.is_none() && rotation_focus.is_none() {
+    for (index, top) in [
+        (0, 141),
+        (SETTINGS_FPS, 224),
+        (SETTINGS_QUALITY, 307),
+        (SETTINGS_BLUR, 390),
+        (SETTINGS_RANDOM, 473),
+        (SETTINGS_LANGUAGE, 733),
+    ] {
+        if index == selected && !dropdown_open {
             for y in 0..72 {
                 for x in 0..474 {
                     if rounded(x, y, 474, 72, 13)
@@ -1916,26 +1983,18 @@ fn draw_settings(
                 }
             }
         }
-        if index == SETTINGS_LANGUAGE {
-            draw_language_select(&mut pixels, top, language_focus);
+        if let Some(menu) = SettingsSelect::for_row(index) {
+            let active = menu.active(settings);
+            if index == selected
+                && let Some(choice) = focus
+            {
+                expanded = Some((menu, top, active, choice));
+            } else {
+                draw_settings_select(&mut pixels, menu, top, active, None);
+            }
             continue;
         }
-        if index == 3 {
-            panel(&mut pixels, 202, 402, 275, 48, 9, [81, 71, 96, 255]);
-            panel(&mut pixels, 204, 404, 271, 44, 7, [32, 33, 42, 255]);
-            centered_row_text(
-                &mut pixels,
-                216,
-                426,
-                227,
-                tr(settings.rotation.label()),
-                23,
-                [247; 4],
-            );
-            draw_select_chevron(&mut pixels, 402, rotation_focus.is_some());
-            continue;
-        }
-        if index == 2 {
+        if index == SETTINGS_BLUR {
             let value = draft.unwrap_or(settings.blur);
             draw_settings_slider(&mut pixels, 309, top + 32, 109, value);
             ringtone_text(
@@ -1949,11 +2008,7 @@ fn draw_settings(
             );
             continue;
         }
-        let on = if index == 0 {
-            settings.enabled
-        } else {
-            settings.animate_gifs
-        };
+        let on = settings.enabled;
         panel(
             &mut pixels,
             399,
@@ -1977,18 +2032,18 @@ fn draw_settings(
             [247; 4],
         );
     }
-    if selected == 2 {
+    if selected == SETTINGS_BLUR {
         ringtone_text(
             &mut pixels,
             24,
-            920,
+            940,
             464,
             tr("Left/right adjusts. Confirm."),
             [189, 185, 200, 255],
             false,
         );
     }
-    if language_focus.is_none() && rotation_focus.is_none() {
+    if selected != SETTINGS_LANGUAGE || !dropdown_open {
         let (text, detail, icon, icon_color) = match update {
             UpdateStatus::Available(tag) => {
                 ("View update", Some(release_label(tag)), "↗", LAVENDER)
@@ -2011,7 +2066,7 @@ fn draw_settings(
         panel(
             &mut pixels,
             19,
-            757,
+            840,
             474,
             77,
             13,
@@ -2020,7 +2075,7 @@ fn draw_settings(
         panel(
             &mut pixels,
             22,
-            760,
+            843,
             468,
             71,
             10,
@@ -2033,39 +2088,19 @@ fn draw_settings(
         centered_row_text(
             &mut pixels,
             38,
-            if detail.is_some() { 783 } else { 795 },
+            if detail.is_some() { 866 } else { 878 },
             380,
             tr(text),
             24,
             [247; 4],
         );
-        centered_row_text(&mut pixels, 442, 795, 39, icon, 28, icon_color);
+        centered_row_text(&mut pixels, 442, 878, 39, icon, 28, icon_color);
         if let Some(detail) = detail {
-            centered_row_text(&mut pixels, 38, 808, 380, &detail, 20, LAVENDER);
+            centered_row_text(&mut pixels, 38, 891, 380, &detail, 20, LAVENDER);
         }
     }
-    if let Some(focus) = rotation_focus {
-        panel(&mut pixels, 202, 455, 275, 161, 10, [81, 71, 96, 255]);
-        panel(&mut pixels, 204, 457, 271, 157, 8, [35, 36, 45, 255]);
-        for (index, mode) in wallpaper::Rotation::OPTIONS.into_iter().enumerate() {
-            let y = 461 + index * 50;
-            if index == focus {
-                panel(&mut pixels, 208, y, 263, 48, 7, LAVENDER);
-                panel(&mut pixels, 210, y + 2, 259, 44, 5, [51, 43, 67, 255]);
-            }
-            centered_row_text(
-                &mut pixels,
-                219,
-                y + 24,
-                211,
-                tr(mode.label()),
-                23,
-                [247; 4],
-            );
-            if mode == settings.rotation {
-                centered_row_text(&mut pixels, 441, y + 24, 27, "✓", 24, LAVENDER);
-            }
-        }
+    if let Some((menu, top, active, choice)) = expanded {
+        draw_settings_select(&mut pixels, menu, top, active, Some(choice));
     }
     finish_frame(pixels)
 }
@@ -2394,7 +2429,11 @@ fn draw_wallpaper_actions(
         )
     } else {
         (
-            [("Apply", Apply), ("Adjust crop", Crop), ("More options", More)],
+            [
+                ("Apply", Apply),
+                ("Adjust crop", Crop),
+                ("More options", More),
+            ],
             match action {
                 WallpaperAction::Apply => 0,
                 WallpaperAction::Crop => 1,
@@ -2646,17 +2685,12 @@ fn draw_card(
     item: &Wallpaper,
     focused: bool,
     applied: bool,
-    frame: Option<&[u8]>,
+    frame: Option<(&[u8], ImageQuality)>,
 ) {
     let thumbnail = item.thumbnail();
-    if let Some(source) = frame {
-        photo(
-            pixels,
-            source,
-            crate::import_image::GIF_WIDTH,
-            crate::import_image::GIF_HEIGHT,
-            x,
-        );
+    if let Some((source, quality)) = frame {
+        let [width, height] = quality.gif_size().map(usize::from);
+        photo(pixels, source, width, height, x);
     } else if let Some(thumbnail) = &thumbnail {
         photo(
             pixels,
@@ -3410,33 +3444,17 @@ fn poll_navigation() {
                 }
                 continue;
             }
-            if let Some(focus) = display.rotation_focus {
+            if let Some(focus) = display.settings_focus
+                && let Some(menu) = SettingsSelect::for_row(row)
+            {
                 let next = match pressed {
                     1 => focus.saturating_sub(1),
-                    2 => (focus + 1).min(wallpaper::Rotation::OPTIONS.len() - 1),
+                    2 => (focus + 1).min(menu.len() - 1),
                     _ => focus,
                 };
                 if next != focus {
-                    display.rotation_focus = Some(next);
+                    display.settings_focus = Some(next);
                     show(&mut display, Screen::Settings(row), &[], None);
-                }
-                continue;
-            }
-            if let Some(focus) = display.language_focus {
-                let next = match pressed {
-                    1 => focus.saturating_sub(1),
-                    2 => (focus + 1).min(crate::locale::CHOICES - 1),
-                    _ => focus,
-                };
-                if next != focus {
-                    display.language_focus = Some(next);
-                    display.frame = Some(draw_settings(
-                        row,
-                        display.blur_draft,
-                        Some(next),
-                        None,
-                        &display.update,
-                    ));
                 }
                 continue;
             }
@@ -3466,7 +3484,7 @@ fn poll_navigation() {
                     }
                 }
             }
-            if row == 2 && matches!(pressed, 4 | 8) {
+            if row == SETTINGS_BLUR && matches!(pressed, 4 | 8) {
                 let current = display
                     .blur_draft
                     .unwrap_or_else(|| wallpaper::settings().blur);
@@ -3590,7 +3608,7 @@ fn poll_navigation() {
 
 enum GalleryMedia {
     Thumbnail(Arc<Wallpaper>),
-    Animation(Arc<Wallpaper>),
+    Animation(Arc<Wallpaper>, ImageQuality),
 }
 
 static GALLERY_MEDIA: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<GalleryMedia>>> =
@@ -3611,11 +3629,12 @@ fn prepare_gallery_media(display: &mut Display, files: &[Arc<Wallpaper>]) {
             .find(|item| item.needs_thumbnail())
             .map(|item| GalleryMedia::Thumbnail(item.clone()))
     };
+    let quality = wallpaper::settings().quality;
     let job = thumbnail(&files[first..last])
         .or_else(|| {
             gallery_preview_target(display, files)
-                .filter(|item| display.preview_attempt != Some(item.id))
-                .map(|item| GalleryMedia::Animation(item.clone()))
+                .filter(|item| display.preview_attempt != Some((item.id, quality)))
+                .map(|item| GalleryMedia::Animation(item.clone(), quality))
         })
         .or_else(|| thumbnail(&files[last..(last + 2).min(files.len())]))
         .or_else(|| thumbnail(&files[first.saturating_sub(2)..first]));
@@ -3642,14 +3661,14 @@ fn prepare_gallery_media(display: &mut Display, files: &[Arc<Wallpaper>]) {
 }
 
 fn load_gallery_media(job: GalleryMedia) {
-    let (item, frames, is_thumbnail) = match job {
+    let (item, frames, quality) = match job {
         GalleryMedia::Thumbnail(item) => {
             item.prepare_thumbnail();
-            (item, None, true)
+            (item, None, None)
         }
-        GalleryMedia::Animation(item) => {
-            let frames = item.prepare_animation();
-            (item, frames, false)
+        GalleryMedia::Animation(item, quality) => {
+            let frames = item.prepare_animation(quality);
+            (item, frames, Some(quality))
         }
     };
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -3662,7 +3681,7 @@ fn load_gallery_media(job: GalleryMedia) {
         return;
     }
     let (files, active) = wallpaper::gallery(display.gallery_filter);
-    if is_thumbnail {
+    if quality.is_none() {
         let first = (scroll / ROW_PITCH * 2).min(files.len());
         let last = ((scroll + VIEW_HEIGHT).div_ceil(ROW_PITCH) * 2).min(files.len());
         if files[first..last]
@@ -3671,15 +3690,21 @@ fn load_gallery_media(job: GalleryMedia) {
         {
             show(&mut display, screen, &files, active.as_deref());
         }
-    } else if gallery_preview_target(&display, &files).is_some_and(|focused| focused.id == item.id)
+    } else if let Some(quality) = quality
+        && let settings = wallpaper::settings()
+        && quality == settings.quality
+        && let Some(interval) = settings.animation_fps.interval()
+        && gallery_preview_target(&display, &files).is_some_and(|focused| focused.id == item.id)
     {
-        display.preview_attempt = Some(item.id);
+        display.preview_attempt = Some((item.id, quality));
         if let Some(frames) = frames {
             let now = std::time::Instant::now();
             display.preview = Some(GalleryPreview {
                 applied: wallpaper::is_selected(&item, active.as_deref()),
                 item,
                 frames,
+                quality,
+                interval,
                 origin: [
                     (20 + selected % 2 * 238) as u32,
                     (VIEW_TOP + selected / 2 * ROW_PITCH - scroll) as u32,
@@ -3706,7 +3731,7 @@ mod tests {
         };
         let gallery = render(&display, screen, &[], None);
         let menu = draw_gallery_menu(gallery.clone(), 0);
-        let settings = draw_settings(SETTINGS_PREVIEW, None, None, None, &UpdateStatus::Current);
+        let settings = draw_settings(SETTINGS_PREVIEW, None, None, &UpdateStatus::Current);
         let color = |frame: &Frame, x, y| {
             let offset = (y * WIDTH + x) * 4;
             <[u8; 4]>::try_from(&frame.rgba[offset..offset + 4]).unwrap()
@@ -3719,7 +3744,7 @@ mod tests {
         assert_eq!(color(&menu, 45, 799), LAVENDER);
         assert_eq!(color(&menu, 45, 799), color(&wallpaper_menu, 45, 799));
         assert_eq!(color(&menu, 120, 845), color(&wallpaper_menu, 120, 845));
-        assert_eq!(color(&settings, 46, 526), LAVENDER);
+        assert_eq!(color(&settings, 46, 609), LAVENDER);
         display.screen = screen;
         drop(display);
         confirm();
@@ -3732,6 +3757,27 @@ mod tests {
         assert_eq!(display.gallery_header, Some(3));
         display.gallery_header = None;
         display.screen = Screen::Home;
+    }
+
+    #[test]
+    fn all_settings_selects_draw_the_same_radio_states_as_language() {
+        let mut pixels = BACKGROUND.repeat(WIDTH * 1024);
+        for menu in [
+            SettingsSelect::Fps,
+            SettingsSelect::Quality,
+            SettingsSelect::Random,
+            SettingsSelect::Language,
+        ] {
+            draw_settings_select(&mut pixels, menu, 224, 0, Some(1));
+            let center = |choice: usize| ((224 + 71 + choice * 52 + 25) * WIDTH + 450) * 4;
+            let active = center(0);
+            let focused_inactive = center(1);
+            assert_eq!(&pixels[active..active + 4], &LAVENDER);
+            assert_eq!(
+                &pixels[focused_inactive..focused_inactive + 4],
+                &[51, 43, 67, 255]
+            );
+        }
     }
 
     #[test]

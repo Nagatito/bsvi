@@ -8,7 +8,7 @@ BetterSettings VI adds a native phone app for managing wallpapers, ringtone
 files, and a small set of phone settings. It is a standalone mod and does not
 require VISE.
 
-**Current version: v0.3.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.3.1** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
 
@@ -71,10 +71,19 @@ GIFs loop while the phone home screen is active,
 pause inside apps, and preview in the wallpaper gallery while focused. A red
 triangle marks animated wallpapers and a yellow triangle marks images that
 need cropping. The crop editor uses the first frame.
-Playback updates at up to about 15 frames per second. GIFs support up to 240 source
-frames, 4,194,304 canvas pixels and 32 MiB per file. Playback samples up to
-48 frames at 128 × 256 and uses a bounded texture cache. If this cache fills, the wallpaper
-falls back to its first frame until the game is restarted.
+Under **Settings → Wallpapers**, use **Animation FPS** to select **10**, **15**,
+**20**, or **25 FPS**, or **Disabled** to show only the first frame. **15 FPS**
+is the default. The selected rate caps updates to the phone wallpaper and
+gallery preview while keeping the GIF's playback timing.
+
+**Image quality** sets the texture resolution. **Standard** uses 256 × 512 for
+still wallpapers and 128 × 256 for animated frames. **High** uses 512 × 1024 and
+256 × 512, respectively. The FPS and quality settings are saved per character.
+
+GIFs support up to 240 source frames, 4,194,304 canvas pixels, and 32 MiB per
+file. Playback samples up to 48 frames and uses a bounded texture cache. If
+this cache fills, the wallpaper falls back to its first frame until the game is
+restarted.
 
 BSVI scales and crops supported images to fit the
 phone screen. Non-vertical images are marked with a warning because cropping
@@ -143,7 +152,7 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.3.0/`.
+The script builds the DLL and stages it under `builds/v0.3.1/`.
 
 ## How it works
 

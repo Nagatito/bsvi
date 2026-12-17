@@ -85,6 +85,8 @@ pub fn text(english: &str) -> &str {
         "Disabled" => "Desativado",
         "All wallpapers" => "Todos",
         "Favorites only" => "Apenas favoritos",
+        "Standard" => "Padrão",
+        "High" => "Alta",
         "All" => "Todos",
         "Favorites" => "Favoritos",
         "Gallery options" => "Opções da galeria",

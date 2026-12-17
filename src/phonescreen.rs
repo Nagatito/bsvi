@@ -290,7 +290,7 @@ unsafe extern "system" fn execute(
 // Each rendered screen gets an immutable upload buffer on first use.
 struct Ring {
     buffers: std::collections::HashMap<u64, ID3D12Resource>,
-    previews: std::collections::HashMap<(usize, usize, bool, bool), ID3D12Resource>,
+    previews: std::collections::HashMap<(usize, usize, bool, bool, crate::wallpaper::ImageQuality), ID3D12Resource>,
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);

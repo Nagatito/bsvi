@@ -225,7 +225,7 @@ fn run_installer(tag: &str) -> std::io::Result<()> {
 
 pub fn status() -> Status {
     if cfg!(feature = "simulate-update") {
-        return Status::Available("v0.3.1".into());
+        return Status::Available("v0.3.2".into());
     }
     CHECK.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
 }

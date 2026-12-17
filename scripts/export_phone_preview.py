@@ -52,17 +52,18 @@ for pt in (False, True):
 
     canvas,d = screen(settings, centered=True)
     label(d,(25,115),"Papéis de parede" if pt else "Wallpapers",23,"#b8b3c3",anchor="lm")
-    label(d,(25,499),ringtones,23,"#b8b3c3",anchor="lm")
-    label(d,(25,624),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
+    label(d,(25,582),ringtones,23,"#b8b3c3",anchor="lm")
+    label(d,(25,707),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
     for top,title in [
         (141,"Usar papéis personalizados" if pt else "Use custom wallpapers"),
-        (224,"Animar GIFs" if pt else "Animate GIFs"),
-        (307,"Desfocar fundo" if pt else "Blur wallpaper"),
-        (390,"Aleat\u00f3rio" if pt else "Random"),
-        (650,"Idioma" if pt else "Language"),
+        (224,"FPS da animação" if pt else "Animation FPS"),
+        (307,"Qualidade de imagem" if pt else "Image quality"),
+        (390,"Desfocar fundo" if pt else "Blur wallpaper"),
+        (473,"Aleatório" if pt else "Random"),
+        (733,"Idioma" if pt else "Language"),
     ]:
         d.rounded_rectangle((19,top,492,top+71),13,fill="#262630",outline="#3d3949",width=2)
-        label(d,(38,top+36),title,26,anchor="lm")
+        label(d,(38,top+36),title,22 if top in (224, 307) else 26,anchor="lm")
     save(canvas,"settings"+suffix)
 
     canvas,d = screen(custom if pt else "Wallpapers")
