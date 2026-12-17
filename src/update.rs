@@ -1,7 +1,8 @@
 use std::{
-    io::{BufRead, BufReader},
+    fs,
+    io::{self, BufRead, BufReader},
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
@@ -9,6 +10,49 @@ use std::{
 
 const HOST: &str = "https://github.com";
 const RELEASES: &str = "/Nagatito/bsvi/releases/";
+const UPDATE_NOTICE: &str = "update-notice.txt";
+
+pub fn note_updated_startup(dll: &Path) {
+    let Some(path) = crate::wallpaper::preference_path(UPDATE_NOTICE) else {
+        return;
+    };
+    let Some(directory) = dll.parent().filter(|_| dll.is_absolute()) else {
+        return;
+    };
+    let version = env!("BSVI_INSTALLED_VERSION");
+    let seen = format!("seen:{version}");
+    if fs::read_to_string(&path).is_ok_and(|value| value == seen) {
+        return;
+    }
+    // The backup also identifies an upgrade from v0.2.0, whose updater never wrote a receipt.
+    if fs::read_dir(directory).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            is_update_backup(&entry.file_name().to_string_lossy())
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    }) && let Err(error) = crate::wallpaper::write_preference(&path, version)
+    {
+        crate::integration::observer::log_event(&format!(
+            "BSVI: could not record update ({error})"
+        ));
+    }
+}
+
+pub fn take_updated_notice() -> bool {
+    let Some(path) = crate::wallpaper::preference_path(UPDATE_NOTICE) else {
+        return false;
+    };
+    let version = env!("BSVI_INSTALLED_VERSION");
+    if !fs::read_to_string(&path).is_ok_and(|value| value == version) {
+        return false;
+    }
+    if let Err(error) = crate::wallpaper::write_preference(&path, &format!("seen:{version}")) {
+        crate::integration::observer::log_event(&format!(
+            "BSVI: could not acknowledge update ({error})"
+        ));
+    }
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -32,6 +76,45 @@ pub enum Install {
 
 pub fn set_dll_path(path: PathBuf) {
     let _ = DLL_PATH.set(path);
+}
+
+pub fn cleanup_backups(dll: &Path) -> io::Result<()> {
+    let Some(directory) = dll.parent().filter(|_| dll.is_absolute()) else {
+        return Ok(());
+    };
+
+    // Match backups produced by update-release.ps1, including older releases.
+    let mut result = Ok(());
+    for entry in fs::read_dir(directory)? {
+        if let Err(error) = entry.and_then(|entry| {
+            if is_update_backup(&entry.file_name().to_string_lossy())
+                && entry.file_type()?.is_file()
+            {
+                match fs::remove_file(entry.path()) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    outcome => outcome?,
+                }
+            }
+            Ok(())
+        }) {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+fn is_update_backup(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix(".bsvi-update-")
+        .and_then(|name| name.strip_suffix(".tmp.bak"))
+    else {
+        return false;
+    };
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 fn helper(tag: &str, mode: &str) -> std::io::Result<Command> {
@@ -58,7 +141,7 @@ pub fn notes(tag: String) -> mpsc::Receiver<Option<String>> {
     let (sender, receiver) = mpsc::channel();
     let _ = std::thread::Builder::new().name("BSVI release notes".into()).spawn(move || {
         let body = if cfg!(feature = "simulate-update") {
-            Some("# Wallpaper gallery\n- Favorites appear first in the gallery.\n- Random mode can use only favorites.\n- Animated GIFs can be paused in Settings.\n\n# Updates\n- Read release notes on the phone.\n- Try the experimental updater.\n\nThis is a simulated release. No files will be replaced.".into())
+            Some("# Wallpapers\n- Filter the gallery and open its folder.\n- Browse larger collections.\n\n# Ringtones\n- Adjust preview volume in Settings.\n\nThis is a simulated release. No files will be replaced.".into())
         } else {
             helper(&tag, "notes").and_then(|mut command| command.output()).ok()
                 .filter(|output| output.status.success())
@@ -142,7 +225,7 @@ fn run_installer(tag: &str) -> std::io::Result<()> {
 
 pub fn status() -> Status {
     if cfg!(feature = "simulate-update") {
-        return Status::Available("v0.2.1".into());
+        return Status::Available("v0.3.1".into());
     }
     CHECK.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
 }
@@ -241,6 +324,47 @@ pub fn open_release(tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleans_old_updater_backups_and_preserves_other_entries() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("bsvi-{}-{timestamp}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let dll = directory.join("BetterSettings.dll");
+        let old_backups = [
+            directory.join(".bsvi-update-00000000-0000-0000-0000-000000000001.tmp.bak"),
+            directory.join(".bsvi-update-00000000-0000-0000-0000-000000000002.tmp.bak"),
+        ];
+        let retained_files = [
+            &dll,
+            &directory.join("BetterSettings.dll.bak"),
+            &directory.join(".bsvi-update-manual.tmp.bak"),
+            &directory.join(".bsvi-update-00000000-0000-0000-0000-000000000003.tmp"),
+        ];
+        let retained_directory =
+            directory.join(".bsvi-update-00000000-0000-0000-0000-000000000004.tmp.bak");
+        fs::create_dir(&retained_directory).unwrap();
+        for path in old_backups.iter().chain(retained_files.into_iter()) {
+            fs::write(path, b"test").unwrap();
+        }
+
+        cleanup_backups(&dll).unwrap();
+        cleanup_backups(&dll).unwrap();
+
+        for path in old_backups {
+            assert!(!path.exists());
+        }
+        for path in retained_files {
+            assert_eq!(fs::read(path).unwrap(), b"test");
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(retained_directory).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn recognizes_release_tags_and_rejects_unrelated_redirects() {

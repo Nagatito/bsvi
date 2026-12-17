@@ -131,6 +131,7 @@ pub fn install(image: usize, log: PathBuf) -> Result<(), String> {
         .map_err(|_| "observer already initialized")?;
     crate::wallpaper::load(&log);
     crate::locale::load();
+    super::ringtone_preview::load_volume();
     GAME.store(image, Ordering::Release);
     let mut specs = vec![
         hooks::HookSpec {

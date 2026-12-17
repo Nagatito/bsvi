@@ -8,7 +8,7 @@ BetterSettings VI adds a native phone app for managing wallpapers, ringtone
 files, and a small set of phone settings. It is a standalone mod and does not
 require VISE.
 
-**Current version: v0.2.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.3.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
 
@@ -16,11 +16,14 @@ require VISE.
 
 - Use PNG and JPEG wallpapers or animated GIFs. Import files from the mod
   folder or directly from an HTTPS image link.
+- Browse collections larger than 32 wallpapers with on-demand thumbnails. Filter
+  by favorites or GIFs and manage the folder from the gallery header.
 - Crop wallpapers in-game, adjust blur from 0% to 100%, or pick a random
-  wallpaper each time the phone opens.
+  wallpaper from all images or only favorites each time the phone opens.
 - Save wallpaper settings and ringtone choices separately for Jason and Lucia.
-- Use MP3 or WAV ringtones. Preview your selection and trim longer tracks in
-  the app.
+- Use MP3 or WAV ringtones, trim longer tracks in the app, and adjust the
+  preview volume separately from call volume.
+- View release notes and install eligible updates directly from the app.
 - Choose English, Brazilian Portuguese, or the game's language from the
   language selector in BSVI Settings.
 - Open BSVI from its home-screen app or the native **Third-party plugins**
@@ -30,7 +33,7 @@ require VISE.
 
 | Port / environment | Version tested | Status |
 |---|---:|---|
-| Clancy | 1.9.0 | I verified that the app and ringtone replacement worked on earlier builds. |
+| Clancy | 1.9.8, 1.9.0 | App tested on 1.9.8 with v0.3.0. Logs show native ringtone replacement active. The app and ringtone replacement also worked on 1.9.0 with earlier BSVI builds. |
 | VODKA | 0.7.5 | App, ringtone previews and animated GIF playback confirmed. Ringtone playback in an actual call awaits confirmation. |
 | Other LARP-based forks | Varies | Compatibility varies by build. Ringtone replacement requires compatible audio imports and a recognized game audio archive. |
 
@@ -45,17 +48,26 @@ Download the ZIP package or, when available, `BetterSettings.dll` from
 1. Close the game.
 2. Place `BetterSettings.dll` in your loader's `mods` folder. If you downloaded
    the ZIP, merge its `mods` folder into your loader's installation folder.
-4. Start the game, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
+3. Start the game, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
 
 On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
 `Wallpapers` and `Ringtones` folders.
 
+When an update is available, open **Settings** to read the release notes and
+start the download. In-app installation requires a standalone DLL in the release
+and applies after you close the game. On a successful restart, BSVI removes
+its update backups and shows the installed version once when you open the app.
+
 ## Add wallpapers
 
-Copy PNG, JPEG or GIF images into `mods/BSVI/Wallpapers`, then reopen the Wallpapers
-gallery to refresh the list. You can also use the gallery's **+** tile to
-import an image from a direct HTTPS image URL. The image is downloaded into the
-wallpapers folder for later use. GIFs loop while the phone home screen is active,
+Copy PNG, JPEG or GIF images into `mods/BSVI/Wallpapers`. Select the three-dot
+button in the gallery header for **Open folder** and **Reload files**. The
+**All**, **Favorites**, and **GIFs** tabs use **LB/RB** on a controller or
+**Q/Tab** on a keyboard. To favorite an image, select it and open **More options**.
+Use the **+** tile to import an image from a direct HTTPS URL. The image is
+saved in the wallpaper folder.
+
+GIFs loop while the phone home screen is active,
 pause inside apps, and preview in the wallpaper gallery while focused. A red
 triangle marks animated wallpapers and a yellow triangle marks images that
 need cropping. The crop editor uses the first frame.
@@ -76,7 +88,9 @@ Copy MP3 or WAV files into `mods/BSVI/Ringtones`, then open **Ringtones** in
 BSVI. Select a file to show **Apply** and **Adjust clip**. Applying a custom
 ringtone also plays a short preview. The clip editor lets you choose and
 preview a section up to 19.68 seconds long. The selected file and clip are
-saved separately for each protagonist.
+saved separately for each protagonist. Adjust **Settings → Ringtones → Preview
+volume** to change previews in both the list and clip editor. Incoming calls
+follow the game's volume.
 
 To hear the custom ringtone in normal gameplay, select **Dreamy** (shown as
 **Onírico** in Brazilian Portuguese) in the game's native ringtone settings.
@@ -109,9 +123,10 @@ ringtone choices are stored per protagonist where applicable.
   wallpapers or MP3/WAV for ringtones. Reopen the relevant gallery to refresh.
 - **The game build or loader differs:** check the tested versions in
   [Port compatibility](#port-compatibility). VISE is not required.
-- **Ringtone service unavailable:** check the log for `stock audio retained`.
-  If automatic discovery cannot locate the game folder, set `BSVI_GAME_DIR`
-  to the folder containing the original `audio.rpf` before launching the port.
+- **Ringtone service unavailable:** previews can still play while calls use the
+  game's ringtone. Check the log for `stock audio retained`. If the log says
+  `audio.rpf` could not be found, set `BSVI_GAME_DIR` to the folder containing
+  the original archive before launching the port.
 - **Reporting a problem:** attach `%LOCALAPPDATA%\BetterSettings\logs\bsvi.log`
   and include the loader and game versions. Review the log first and remove
   personal information, such as Windows account names or local file paths.
@@ -128,7 +143,7 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.2.0/`.
+The script builds the DLL and stages it under `builds/v0.3.0/`.
 
 ## How it works
 

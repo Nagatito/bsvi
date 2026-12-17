@@ -12,6 +12,11 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, VirtualProtect, VirtualQuery,
 };
 
 const ARCHIVE_LENGTH: u64 = 28_543_454_672;
@@ -94,6 +99,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
 }
 
 pub fn set_directory(dll: &Path) {
@@ -318,26 +324,30 @@ pub fn prepare(image: usize) {
     let started = std::thread::Builder::new()
         .name("BSVI native ringtone".into())
         .spawn(move || {
-            let result = (|| {
-                let game = game_folder(root).ok_or("game folder with audio.rpf not found")?;
-                let stock = stock_packets(&game.join("audio.rpf"))?;
-                STOCK
-                    .set(stock)
-                    .map_err(|_| "ringtone already initialized")?;
-                install(image)?;
-                Ok::<(), String>(())
-            })();
+            let result = game_folder(root)
+                .ok_or_else(|| "game folder with audio.rpf not found".to_owned())
+                .and_then(|game| stock_packets(&game.join("audio.rpf")))
+                .and_then(|stock| {
+                    STOCK
+                        .set(stock)
+                        .map_err(|_| "ringtone already initialized".to_owned())
+                });
             if let Err(error) = result {
                 log_event(&format!(
                     "BSVI native ringtone: stock audio retained ({error})"
                 ));
                 return;
             }
-            restore_choices();
-            log_event("BSVI native ringtone: armed (the Dreamy ringtone slot)");
+            let mut armed = arm_audio(image, Duration::from_secs(3));
             for selection in receiver {
-                let result =
-                    save_selection(selection.person, selection.name.as_deref(), selection.clip);
+                if !armed {
+                    armed = arm_audio(image, Duration::from_millis(750));
+                }
+                let result = if armed {
+                    save_selection(selection.person, selection.name.as_deref(), selection.clip)
+                } else {
+                    Err(SelectionError::Unavailable)
+                };
                 let _ = selection.reply.send(result);
             }
         });
@@ -517,15 +527,131 @@ fn slot_has_import(image: usize, lookup: usize, expected: &[u8]) -> bool {
     read_memory(image + rva + 2, &mut name) && name == expected
 }
 
-fn install(image: usize) -> Result<(), String> {
-    // Imports verified against the unmodified Xbox Series 1.0.2.1 PE and the
-    // xapu HLE ABI observed in Clancy v1.9.0. Other runners must expose the
-    // same imports. The only writes are to these import slots.
-    const IMPORTS: [(usize, usize, &[u8]); 3] = [
-        (0x679_4148, 0x679_2CD0, b"XApuDequeueResult\0"),
-        (0x679_4150, 0x679_2CD8, b"XApuDisconnect\0"),
-        (0x679_4158, 0x679_2CE0, b"XApuEnqueueCommand\0"),
-    ];
+// The checked Xbox import layout is independent of where a loader binds its functions.
+const IMPORTS: [(usize, usize, &[u8]); 3] = [
+    (0x679_4148, 0x679_2CD0, b"XApuDequeueResult\0"),
+    (0x679_4150, 0x679_2CD8, b"XApuDisconnect\0"),
+    (0x679_4158, 0x679_2CE0, b"XApuEnqueueCommand\0"),
+];
+
+fn arm_audio(image: usize, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let imports = loop {
+        match audio_imports(image) {
+            Ok(imports) => break imports,
+            Err(error) if Instant::now() >= deadline => {
+                log_event(&format!(
+                    "BSVI native ringtone: stock audio retained ({error})"
+                ));
+                return false;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(125)),
+        }
+    };
+    if let Err(error) = install(image, imports) {
+        log_event(&format!(
+            "BSVI native ringtone: stock audio retained ({error})"
+        ));
+        return false;
+    }
+    restore_choices();
+    log_event("BSVI native ringtone: armed (the Dreamy ringtone slot)");
+    true
+}
+
+fn executable(address: usize) -> bool {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    (unsafe {
+        VirtualQuery(
+            address as *const _,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    }) != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & PAGE_GUARD == 0
+        && matches!(
+            info.Protect & 0xff,
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+fn branch_target(address: usize, bytes: &[u8; 16]) -> Option<usize> {
+    let (address, bytes) = if bytes.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+        (address.checked_add(4)?, &bytes[4..])
+    } else {
+        (address, bytes.as_slice())
+    };
+    match bytes {
+        [0xe9, relative @ ..] => address
+            .checked_add(5)?
+            .checked_add_signed(i32::from_le_bytes(relative[..4].try_into().ok()?) as isize),
+        [0xff, 0x25, relative @ ..] => {
+            let indirect = address
+                .checked_add(6)?
+                .checked_add_signed(i32::from_le_bytes(relative[..4].try_into().ok()?) as isize)?;
+            let mut pointer = [0; 8];
+            read_memory(indirect, &mut pointer).then(|| usize::from_le_bytes(pointer))
+        }
+        [0x48, 0xb8, address @ .., 0xff, 0xe0, _, _, _, _]
+        | [0x48, 0xb8, address @ .., 0xff, 0xe0] => {
+            Some(usize::from_le_bytes(address.try_into().ok()?))
+        }
+        [0x49, 0xbb, address @ .., 0x41, 0xff, 0xe3, _, _, _] => {
+            Some(usize::from_le_bytes(address.try_into().ok()?))
+        }
+        _ => None,
+    }
+}
+
+fn audio_target(mut address: usize, host: usize, size: usize, export: usize) -> Option<usize> {
+    for _ in 0..4 {
+        if !executable(address) {
+            return None;
+        }
+        if address == export || matches!(address.checked_sub(host), Some(rva) if rva < size) {
+            return Some(address);
+        }
+        let mut bytes = [0; 16];
+        if !read_memory(address, &mut bytes) {
+            return None;
+        }
+        address = branch_target(address, &bytes)?;
+    }
+    None
+}
+
+fn module_name(address: usize) -> String {
+    let mut module = std::ptr::null_mut();
+    const FROM_ADDRESS_UNCHANGED: u32 = 4 | 2;
+    if unsafe {
+        crate::GetModuleHandleExW(FROM_ADDRESS_UNCHANGED, address as *const u16, &mut module)
+    } == 0
+    {
+        return if executable(address) {
+            "executable memory outside a loaded module"
+        } else {
+            "not executable"
+        }
+        .to_owned();
+    }
+    let mut buffer = [0u16; 1024];
+    let length =
+        unsafe { crate::GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+    let path = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
+    Path::new(&path).file_name().map_or_else(
+        || "unknown module".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+struct AudioImports {
+    slots: [usize; 3],
+    targets: [usize; 3],
+}
+
+fn audio_imports(image: usize) -> Result<AudioImports, String> {
     let host = unsafe { GetModuleHandleW(std::ptr::null()) };
     if host == 0 {
         return Err("host module unavailable".into());
@@ -539,7 +665,11 @@ fn install(image: usize) -> Result<(), String> {
         return Err("host PE size unavailable".into());
     }
     let size = u32::from_le_bytes(offset) as usize;
-    let mut original = [0usize; 3];
+    let library = unsafe { GetModuleHandleW(windows::core::w!("xapu.dll").as_ptr()) };
+    let mut imports = AudioImports {
+        slots: [0; 3],
+        targets: [0; 3],
+    };
     for (index, &(slot, lookup, name)) in IMPORTS.iter().enumerate() {
         if !slot_has_import(image, lookup, name) {
             return Err("unrecognized console audio imports".into());
@@ -548,25 +678,70 @@ fn install(image: usize) -> Result<(), String> {
         if !read_memory(image + slot, &mut pointer) {
             return Err("audio import slot unavailable".into());
         }
-        original[index] = usize::from_le_bytes(pointer);
-        if !matches!(original[index].checked_sub(host),Some(rva) if rva<size) {
-            return Err("audio imports are not bound to the supported host executable".into());
-        }
+        let address = usize::from_le_bytes(pointer);
+        let export = if library == 0 {
+            0
+        } else {
+            unsafe { GetProcAddress(library, name.as_ptr()) }
+        };
+        let Some(target) = audio_target(address, host, size, export) else {
+            return Err(format!(
+                "{} points to {}",
+                String::from_utf8_lossy(&name[..name.len() - 1]),
+                module_name(address)
+            ));
+        };
+        imports.slots[index] = address;
+        imports.targets[index] = target;
     }
-    DEQUEUE.store(original[0], Ordering::Release);
-    DISCONNECT.store(original[1], Ordering::Release);
-    ENQUEUE.store(original[2], Ordering::Release);
-    for (index, replacement) in [
+    Ok(imports)
+}
+
+fn replace_audio_slot(address: usize, expected: usize, replacement: usize) -> bool {
+    let mut protection = 0;
+    unsafe {
+        if VirtualProtect(
+            address as *const _,
+            size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut protection,
+        ) == 0
+        {
+            return false;
+        }
+        let changed = AtomicUsize::from_ptr(address as *mut usize)
+            .compare_exchange(expected, replacement, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        VirtualProtect(
+            address as *const _,
+            size_of::<usize>(),
+            protection,
+            &mut protection,
+        );
+        changed
+    }
+}
+
+fn install(image: usize, imports: AudioImports) -> Result<(), String> {
+    DEQUEUE.store(imports.targets[0], Ordering::Release);
+    DISCONNECT.store(imports.targets[1], Ordering::Release);
+    ENQUEUE.store(imports.targets[2], Ordering::Release);
+    let replacements = [
         dequeue as *const () as usize,
         disconnect as *const () as usize,
         enqueue as *const () as usize,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    for (index, &replacement) in replacements.iter().enumerate() {
         let address = image + IMPORTS[index].0;
-        if unsafe { crate::title::swap_slot(address, replacement) } != Some(original[index]) {
-            return Err("could not activate the audio import hook".into());
+        if !replace_audio_slot(address, imports.slots[index], replacement) {
+            for prior in (0..index).rev() {
+                replace_audio_slot(
+                    image + IMPORTS[prior].0,
+                    replacements[prior],
+                    imports.slots[prior],
+                );
+            }
+            return Err("audio imports changed before the hooks could be installed".into());
         }
     }
     Ok(())
@@ -727,4 +902,25 @@ unsafe extern "system" fn disconnect(connection: usize) -> i32 {
     pending.retain(|key, _| key.0 != connection);
     PENDING_COUNT.store(pending.len(), Ordering::Release);
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_only_recognized_audio_jump_stubs() {
+        let mut code = [0x90; 16];
+        code[..5].copy_from_slice(&[0xe9, 0xfb, 0, 0, 0]);
+        assert_eq!(branch_target(0x1000, &code), Some(0x1100));
+        code[..9].copy_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa, 0xe9, 0xf7, 0, 0, 0]);
+        assert_eq!(branch_target(0x1000, &code), Some(0x1100));
+        code[..2].copy_from_slice(&[0x48, 0xb8]);
+        code[2..10].copy_from_slice(&0x12345usize.to_le_bytes());
+        code[10..12].copy_from_slice(&[0xff, 0xe0]);
+        assert_eq!(branch_target(0x1000, &code), Some(0x12345));
+        code[11] = 0xd0;
+        assert_eq!(branch_target(0x1000, &code), None);
+        assert_eq!(audio_target(0, 0, 1000, 0), None);
+    }
 }

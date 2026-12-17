@@ -2,7 +2,7 @@ use super::{observer::log_event, ringtone_audio, ringtone_native};
 use std::{
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Duration,
@@ -11,6 +11,29 @@ use std::{
 const PREVIEW: Duration = Duration::from_secs(3);
 static WORKER: OnceLock<Mutex<Option<Sender<Request>>>> = OnceLock::new();
 static PLAYING: AtomicBool = AtomicBool::new(false);
+const DEFAULT_VOLUME: u8 = 40;
+const VOLUME_FILE: &str = "ringtone-preview-volume.txt";
+static VOLUME: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
+
+pub fn load_volume() {
+    let saved = crate::wallpaper::preference_path(VOLUME_FILE)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|&value| value <= 100);
+    VOLUME.store(saved.unwrap_or(DEFAULT_VOLUME), Ordering::Release);
+}
+
+pub fn volume() -> u8 {
+    VOLUME.load(Ordering::Acquire)
+}
+
+pub fn set_volume(value: u8) -> std::io::Result<()> {
+    let path = crate::wallpaper::preference_path(VOLUME_FILE)
+        .ok_or_else(|| std::io::Error::other("preferences unavailable"))?;
+    crate::wallpaper::write_preference(&path, &value.to_string())?;
+    VOLUME.store(value, Ordering::Release);
+    Ok(())
+}
 
 pub fn playing() -> bool {
     PLAYING.load(Ordering::Acquire)
@@ -87,7 +110,7 @@ fn run(receiver: Receiver<Request>) {
         } else {
             duration.min(PREVIEW)
         };
-        let wave = wave_bytes(&pcm, duration);
+        let wave = wave_bytes(&pcm, duration, volume());
         // The wave buffer must stay alive until asynchronous playback has stopped.
         const ASYNC_MEMORY: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010; // async, no fallback, memory, no stop
         if unsafe { PlaySoundW(wave.as_ptr().cast(), 0, ASYNC_MEMORY) } == 0 {
@@ -108,7 +131,8 @@ fn run(receiver: Receiver<Request>) {
     }
 }
 
-fn wave_bytes(pcm: &[f32], duration: Duration) -> Vec<u8> {
+fn wave_bytes(pcm: &[f32], duration: Duration, volume: u8) -> Vec<u8> {
+    let gain = f32::from(volume) / 100.0;
     const CHANNELS: usize = 2;
     let rate = ringtone_audio::RATE;
     let frames = (pcm.len() / CHANNELS).min(rate * duration.as_millis() as usize / 1000);
@@ -129,8 +153,29 @@ fn wave_bytes(pcm: &[f32], duration: Duration) -> Vec<u8> {
     for (index, stereo) in pcm.chunks_exact(CHANNELS).take(frames).enumerate() {
         let fade = (frames.saturating_sub(index + 1) as f32 / (rate / 10) as f32).min(1.0);
         for &sample in stereo {
-            wave.extend_from_slice(&((sample * fade * 32767.0) as i16).to_le_bytes());
+            wave.extend_from_slice(&((sample * fade * gain * 32767.0) as i16).to_le_bytes());
         }
     }
     wave
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_volume_scales_pcm_without_changing_its_length() {
+        let pcm = vec![0.5; ringtone_audio::RATE * 2];
+        let full = wave_bytes(&pcm, Duration::from_secs(1), 100);
+        let reduced = wave_bytes(&pcm, Duration::from_secs(1), 40);
+        let muted = wave_bytes(&pcm, Duration::from_secs(1), 0);
+        assert_eq!(&full[..44], &muted[..44]);
+        assert_eq!(full.len(), reduced.len());
+        assert_eq!(i16::from_le_bytes(full[44..46].try_into().unwrap()), 16_383);
+        assert_eq!(
+            i16::from_le_bytes(reduced[44..46].try_into().unwrap()),
+            6_553
+        );
+        assert!(muted[44..].iter().all(|&byte| byte == 0));
+    }
 }

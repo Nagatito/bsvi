@@ -52,19 +52,20 @@ for pt in (False, True):
 
     canvas,d = screen(settings, centered=True)
     label(d,(25,115),"Papéis de parede" if pt else "Wallpapers",23,"#b8b3c3",anchor="lm")
-    label(d,(25,499),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
+    label(d,(25,499),ringtones,23,"#b8b3c3",anchor="lm")
+    label(d,(25,624),"Geral" if pt else "General",23,"#b8b3c3",anchor="lm")
     for top,title in [
         (141,"Usar papéis personalizados" if pt else "Use custom wallpapers"),
         (224,"Animar GIFs" if pt else "Animate GIFs"),
         (307,"Desfocar fundo" if pt else "Blur wallpaper"),
         (390,"Aleat\u00f3rio" if pt else "Random"),
-        (525,"Idioma" if pt else "Language"),
+        (650,"Idioma" if pt else "Language"),
     ]:
         d.rounded_rectangle((19,top,492,top+71),13,fill="#262630",outline="#3d3949",width=2)
         label(d,(38,top+36),title,26,anchor="lm")
     save(canvas,"settings"+suffix)
 
-    canvas,d = screen(custom)
+    canvas,d = screen(custom if pt else "Wallpapers")
     save(canvas,"gallery"+suffix)
 
     canvas,d = screen(ringtones, centered=True)
@@ -118,8 +119,8 @@ for name in ("favorite", "active"):
     save(badge.resize((40,38),Image.Resampling.LANCZOS), name + "-indicator")
 
 # Matching line art for the action dock, independent of font metrics.
-icons = Image.new("L", (24, 24 * 5))
-for index in range(5):
+icons = Image.new("L", (24, 24 * 6))
+for index in range(6):
     glyph = Image.new("L", (96, 96))
     d = ImageDraw.Draw(glyph)
     def stroke(points):
@@ -137,11 +138,13 @@ for index in range(5):
         stroke([(14,10),(14,17)])
     elif index == 3:
         stroke([(15,5),(8,12),(15,19)])
-    else:
+    elif index == 4:
         d.arc((12,12,84,84), 195, 350, fill=255, width=9)
         d.arc((12,12,84,84), 15, 170, fill=255, width=9)
         stroke([(20,4),(21,10),(16,9)])
         stroke([(4,20),(3,14),(8,15)])
+    else:
+        stroke([(3,20),(3,5),(10,5),(12,8),(21,8),(21,20),(3,20)])
     icons.paste(glyph.resize((24,24),Image.Resampling.LANCZOS),(0,index*24))
 (out / "menu-icons.bin").write_bytes(icons.tobytes())
 

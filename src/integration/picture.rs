@@ -15,18 +15,18 @@ fn details(key: u64) -> Option<(u32, u16, u16)> {
             .filter(|frame| frame.ready.load(Ordering::Acquire))
             .map(|_| (GIF_HASH + (key - GIF_KEY) as u32, 128, 256)),
         _ if is_bsvi_wallpaper(key) => {
-            let variant = (key - WALLPAPER_KEY) as u32;
-            let level = (variant / BLUR_OFFSET) as usize;
-            let id = (variant % BLUR_OFFSET) as usize;
+            let variant = (key - WALLPAPER_KEY) as usize;
+            let id = variant / WALLPAPER_VARIANTS;
+            let level = variant % WALLPAPER_VARIANTS;
             REGISTERED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .find(|item| {
-                    item.id == id
-                        && (level == 0 || item.blurred[level - 1].ready.load(Ordering::Acquire))
+                .get(&id)
+                .filter(|item| {
+                    level == 0 && item.ready.load(Ordering::Acquire)
+                        || level > 0 && item.blurred[level - 1].ready.load(Ordering::Acquire)
                 })
-                .map(|_| (WALLPAPER_HASH + variant, 256, 512))
+                .map(|_| (WALLPAPER_HASH + variant as u32, 256, 512))
         }
         _ => None,
     }
@@ -197,10 +197,7 @@ pub unsafe fn register(image: usize) -> Result<u64, &'static str> {
 
 pub fn is_bsvi_wallpaper(key: u64) -> bool {
     (GIF_KEY..GIF_KEY + GIF_SLOTS as u64).contains(&key)
-        || key.checked_sub(WALLPAPER_KEY).is_some_and(|variant| {
-            variant % u64::from(BLUR_OFFSET) < 68
-                && variant / u64::from(BLUR_OFFSET) <= crate::wallpaper::BLUR_LEVELS as u64
-        })
+        || (WALLPAPER_KEY..WALLPAPER_KEY + u64::from(WALLPAPER_HASH_SPACE)).contains(&key)
 }
 
 const GIF_KEY: u64 = 0x4253_5649_4749_0000;
@@ -235,7 +232,8 @@ pub unsafe fn register_gif_frame(
             if frames.len() >= GIF_SLOTS {
                 return Err("GIF texture budget reached");
             }
-            let pixels = &wallpaper.animation.get(index).ok_or("missing GIF frame")?.0;
+            let animation = wallpaper.animation().ok_or("GIF animation unavailable")?;
+            let pixels = &animation.get(index).ok_or("missing GIF frame")?.0;
             let texture = std::sync::Arc::new(GifTexture {
                 variant,
                 pixels: if blur == 0 {
@@ -269,11 +267,13 @@ pub unsafe fn register_gif_frame(
     }
 }
 
-const BLUR_OFFSET: u32 = 0x100;
-const WALLPAPER_KEY: u64 = 0x4253_5649_5750_0000;
-const WALLPAPER_HASH: u32 = 0x4253_5700;
-static REGISTERED: std::sync::Mutex<Vec<std::sync::Arc<crate::wallpaper::Wallpaper>>> =
-    std::sync::Mutex::new(Vec::new());
+const WALLPAPER_VARIANTS: usize = crate::wallpaper::BLUR_LEVELS + 1;
+const WALLPAPER_HASH_SPACE: u32 = 0x0100_0000;
+const WALLPAPER_KEY: u64 = 0x4253_5750_0000_0000;
+const WALLPAPER_HASH: u32 = 0x5300_0000;
+static REGISTERED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<crate::wallpaper::Wallpaper>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Call while holding the game's UI lock, as for the icon.
 pub unsafe fn register_wallpaper(
@@ -282,7 +282,12 @@ pub unsafe fn register_wallpaper(
     blur: u8,
 ) -> Result<u64, &'static str> {
     let level = usize::from(blur / crate::wallpaper::BLUR_STEP);
-    let variant = wallpaper.id as u32 + level as u32 * BLUR_OFFSET;
+    let variant = wallpaper
+        .id
+        .checked_mul(WALLPAPER_VARIANTS)
+        .and_then(|value| value.checked_add(level))
+        .filter(|&value| value < WALLPAPER_HASH_SPACE as usize)
+        .ok_or("wallpaper texture identifiers exhausted")? as u32;
     let key = WALLPAPER_KEY + u64::from(variant);
     let (ready, attempted) = if level > 0 {
         let texture = &wallpaper.blurred[level - 1];
@@ -296,16 +301,16 @@ pub unsafe fn register_wallpaper(
             key,
             WALLPAPER_HASH + variant,
             [256, 512],
-            wallpaper.pixels_for(blur),
+            wallpaper.pixels_for(blur)?,
             ready,
             attempted,
         )
     };
     if result.is_ok() {
         let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        if !registered.iter().any(|item| item.id == wallpaper.id) {
-            registered.push(wallpaper.clone());
-        }
+        registered
+            .entry(wallpaper.id)
+            .or_insert_with(|| wallpaper.clone());
     }
     result
 }

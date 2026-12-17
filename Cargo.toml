@@ -1,6 +1,6 @@
 [package]
 name = "better-settings-vi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "BetterSettings for the GTA VI phone"

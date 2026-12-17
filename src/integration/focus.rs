@@ -397,7 +397,7 @@ fn sync_wallpaper(home: u64, slot: Option<usize>) -> Result<(), &'static str> {
     let selection = wallpaper::selected();
     let state = *session();
     if let Some(item) = selection.as_ref().filter(|item| {
-        item.animation.len() > 1
+        item.animation().is_some()
             && wallpaper::settings().animate_gifs
             && state.home == home
             && home_accepts_animation(state)
@@ -432,7 +432,10 @@ fn set_wallpaper_frame(
     let field = home + WALLPAPER_FIELD;
     let blur = wallpaper::settings().blur;
     if let Some(item) = selection.filter(|_| frame.is_none()) {
-        let _ = item.pixels_for(blur);
+        item.pixels_for(blur)?;
+        if wallpaper::settings().animate_gifs {
+            item.prepare_animation();
+        }
     }
     // The same home object owns the grid and wallpaper binding. Validate it
     // under the game's UI lock before touching the live binding.
@@ -520,14 +523,24 @@ fn tick_gif() {
     // Bound UI rebinding to roughly 15 Hz while keeping the source timing.
     *poll = Some(now + crate::import_image::GIF_UPDATE_INTERVAL);
     let state = *session();
+    if home_accepts_animation(state)
+        && !swap_in_progress()
+        && wallpaper::take_rotation_ready()
+        && let Err(error) = sync_wallpaper(state.home, state.slot)
+    {
+        super::observer::log_event(&format!(
+            "BSVI: random wallpaper could not be bound ({error})"
+        ));
+    }
     let selection = if home_accepts_animation(state) && wallpaper::settings().animate_gifs {
-        wallpaper::selected().filter(|item| item.animation.len() > 1)
+        wallpaper::selected()
     } else {
         None
     };
+    let frames = selection.as_ref().and_then(|item| item.animation());
     let frame = {
         let mut playback = GIF_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(item) = selection.as_ref() else {
+        let (Some(item), Some(frames)) = (selection.as_ref(), frames.as_ref()) else {
             playback.started = None;
             return;
         };
@@ -544,7 +557,7 @@ fn tick_gif() {
         let elapsed = playback
             .started
             .map_or(0, |start| (now - start).as_millis() as u64);
-        let frame = crate::import_image::gif_frame_at(&item.animation, elapsed);
+        let frame = crate::import_image::gif_frame_at(frames, elapsed);
         if playback.started.is_some() && frame == playback.frame {
             return;
         }
@@ -696,16 +709,19 @@ fn handle_phone_event(record: u64) {
                     let result = if wallpaper::enabled() {
                         set_wallpaper(home, state.slot, Some(&selection))
                     } else {
-                        Ok(())
+                        selection.pixels_for(0).map(|_| ())
                     };
                     match result {
                         Ok(()) => {
                             wallpaper::applied(person, &selection);
                             crate::frame::refresh_gallery();
                         }
-                        Err(error) => super::observer::log_event(&format!(
-                            "BSVI: wallpaper could not be applied ({error})"
-                        )),
+                        Err(error) => {
+                            super::observer::log_event(&format!(
+                                "BSVI: wallpaper could not be applied ({error})"
+                            ));
+                            crate::frame::gallery_apply_failed();
+                        }
                     }
                 }
             } else {

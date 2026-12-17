@@ -101,7 +101,18 @@ unsafe extern "system" fn initialize_on_worker(module: *mut c_void) -> u32 {
                         append_log(&log_path, "Phone observer: could not pin DLL");
                     } else {
                         match integration::install_observer(image_base, log_path.clone()) {
-                            Ok(()) => append_log(&log_path, "Phone tile: hooks active"),
+                            Ok(()) => {
+                                append_log(&log_path, "Phone tile: hooks active");
+                                if !cfg!(feature = "simulate-update") {
+                                    update::note_updated_startup(&dll_path);
+                                    if let Err(error) = update::cleanup_backups(&dll_path) {
+                                        append_log(
+                                            &log_path,
+                                            &format!("Update backup cleanup: {error}"),
+                                        );
+                                    }
+                                }
+                            }
                             Err(error) => {
                                 append_log(&log_path, &format!("Phone observer: {error}"))
                             }
@@ -166,7 +177,11 @@ fn write_startup_record(path: &Path, dll_path: &Path) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut log = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(log, "BSVI v0.0.43-dev: native DLL attached")?;
+    writeln!(
+        log,
+        "BSVI v{}: native DLL attached",
+        env!("BSVI_INSTALLED_VERSION")
+    )?;
     writeln!(log, "Module: {}", dll_path.display())?;
     log.flush()
 }
@@ -180,8 +195,8 @@ mod wallpaper;
 
 mod import_image;
 
-mod url_import;
 mod update;
+mod url_import;
 
 mod locale;
 

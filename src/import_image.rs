@@ -55,20 +55,31 @@ pub fn decode(path: &Path) -> Result<(Box<[u8]>, bool), String> {
     decode_crop(path, Crop::default())
 }
 pub fn decode_crop(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
-    load_image(path, Some(crop)).map(|(image, warning)| (image.pixels, warning))
+    load_image(path, Some(crop), (256, 512)).map(|(image, warning)| (image.pixels, warning))
 }
 pub fn editor_image(path: &Path) -> Result<Image, String> {
     if is_gif(path) {
-        let (mut frames, width, height, _) = compose_gif(path, None)?;
+        let (mut frames, width, height, _) = compose_gif(path, None, false)?;
         return Ok(Image {
             pixels: frames.remove(0).0,
             width: width as u32,
             height: height as u32,
         });
     }
-    load_image(path, None).map(|(image, _)| image)
+    load_image(path, None, (256, 512)).map(|(image, _)| image)
 }
-fn load_image(path: &Path, crop: Option<Crop>) -> Result<(Image, bool), String> {
+pub fn thumbnail(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
+    let width = crate::wallpaper::THUMB_WIDTH;
+    let height = crate::wallpaper::THUMB_HEIGHT;
+    if is_gif(path) {
+        let (pixels, warning) = gif_first_frame(path, crop)?;
+        return Ok((resize_gif_frame(&pixels, width, height), warning));
+    }
+    load_image(path, Some(crop), (width as u32, height as u32))
+        .map(|(image, warning)| (image.pixels, warning))
+}
+
+fn load_image(path: &Path, crop: Option<Crop>, size: (u32, u32)) -> Result<(Image, bool), String> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
     let _apartment = Apartment;
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -125,7 +136,7 @@ fn load_image(path: &Path, crop: Option<Crop>) -> Result<(Image, bool), String> 
                 };
                 let clip = factory.CreateBitmapClipper()?;
                 clip.Initialize(&source, &rect)?;
-                (clip.cast::<IWICBitmapSource>()?, 256, 512)
+                (clip.cast::<IWICBitmapSource>()?, size.0, size.1)
             } else {
                 let largest = width.max(height);
                 let scale = largest.min(1024);
@@ -249,12 +260,30 @@ fn gif_value(reader: &IWICMetadataQueryReader, key: PCWSTR) -> Option<u32> {
 
 /// Compose partial GIF frames on the cropped output canvas before publication.
 pub fn gif_frames(path: &Path, crop: Crop) -> Result<(Vec<GifFrame>, bool), String> {
-    compose_gif(path, Some(crop)).map(|(frames, _, _, warning)| (frames, warning))
+    compose_gif(path, Some(crop), true).map(|(frames, _, _, warning)| (frames, warning))
+}
+
+pub fn gif_first_frame(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
+    let (mut frames, _, _, warning) = compose_gif(path, Some(crop), false)?;
+    Ok((frames.remove(0).0, warning))
+}
+
+pub fn resize_gif_frame(source: &[u8], width: usize, height: usize) -> Box<[u8]> {
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row = y * GIF_HEIGHT / height * GIF_WIDTH;
+        for x in 0..width {
+            let index = (row + x * GIF_WIDTH / width) * 4;
+            pixels.extend_from_slice(&source[index..index + 4]);
+        }
+    }
+    pixels.into_boxed_slice()
 }
 
 fn compose_gif(
     path: &Path,
     crop: Option<Crop>,
+    animate: bool,
 ) -> Result<(Vec<GifFrame>, usize, usize, bool), String> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
     let _apartment = Apartment;
@@ -307,7 +336,7 @@ fn compose_gif(
             let mut frames: Vec<GifFrame> = Vec::new();
             let sampled_count = count.min(GIF_PLAYBACK_FRAMES);
             let mut last_sample = None;
-            for index in 0..if crop.is_some() { count } else { 1 } {
+            for index in 0..if animate { count } else { 1 } {
                 let frame = decoder.GetFrame(index)?;
                 let info = frame.GetMetadataQueryReader()?;
                 let left = gif_value(&info, w!("/imgdesc/Left")).unwrap_or(0);

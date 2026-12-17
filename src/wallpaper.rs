@@ -11,16 +11,25 @@ use std::{
 
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 512;
-const MAX_FILES: usize = 32;
-const MAX_IMPORTS_PER_SESSION: usize = 64;
+const THUMBNAILS: usize = 32;
+const CACHED_ANIMATIONS: usize = 3;
+type Animation = Arc<[crate::import_image::GifFrame]>;
+type GalleryItems = Arc<[Arc<Wallpaper>]>;
+type GalleryCache<T> = Mutex<std::collections::VecDeque<(usize, Option<Arc<T>>)>>;
+static ANIMATION_CACHE: GalleryCache<[crate::import_image::GifFrame]> =
+    Mutex::new(std::collections::VecDeque::new());
+static THUMBNAIL_CACHE: GalleryCache<Thumbnail> = Mutex::new(std::collections::VecDeque::new());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(4);
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State {
     files: Vec::new(),
+    gallery_views: [None, None, None],
     favorites: Vec::new(),
     profiles: [None, None],
     rotated: [None, None],
+    rotation_request: [0; 2],
+    rotation_ready: [false; 2],
     protagonist: None,
     settings: [Settings::DEFAULT; 2],
 });
@@ -28,9 +37,12 @@ static SCAN: AtomicBool = AtomicBool::new(false);
 
 struct State {
     files: Vec<Arc<Wallpaper>>,
+    gallery_views: [Option<GalleryItems>; 3],
     favorites: Vec<String>,
     profiles: [Option<Arc<Wallpaper>>; 2],
     rotated: [Option<Arc<Wallpaper>>; 2],
+    rotation_request: [usize; 2],
+    rotation_ready: [bool; 2],
     protagonist: Option<Protagonist>,
     settings: [Settings; 2],
 }
@@ -163,7 +175,8 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
     let person = state
         .protagonist
         .ok_or_else(|| std::io::Error::other("character unavailable"))?;
-    let mut next = state.settings[person.index()];
+    let previous = state.settings[person.index()];
+    let mut next = previous;
     match setting {
         Setting::Wallpapers => next.enabled = !next.enabled,
         Setting::Blur(value) => next.blur = normalize_blur(value),
@@ -188,6 +201,10 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
     }
     if next.rotation == Rotation::Off {
         state.rotated[person.index()] = None;
+    }
+    if previous.rotation != next.rotation || previous.enabled != next.enabled {
+        state.rotation_request[person.index()] += 1;
+        state.rotation_ready[person.index()] = false;
     }
     state.settings[person.index()] = next;
     Ok(())
@@ -221,16 +238,121 @@ pub struct BlurredTexture {
 pub struct Wallpaper {
     pub id: usize,
     pub name: String,
-    pub warning: bool,
-    pub pixels: Box<[u8]>,
-    pub animation: Vec<crate::import_image::GifFrame>,
-    preference: String,
+    pixels: OnceLock<Result<Box<[u8]>, String>>,
+    pub(crate) preference: String,
     stamp: Option<(u64, SystemTime)>,
     source: PathBuf,
     pub crop: Option<Crop>,
     pub ready: AtomicBool,
     pub attempted: AtomicBool,
     pub blurred: [BlurredTexture; BLUR_LEVELS],
+}
+
+pub struct Thumbnail {
+    pub pixels: Box<[u8]>,
+    pub warning: bool,
+}
+
+pub const THUMB_WIDTH: usize = 112;
+pub const THUMB_HEIGHT: usize = 224;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Favorites,
+    Gifs,
+}
+
+impl Filter {
+    pub const OPTIONS: [Self; 3] = [Self::All, Self::Favorites, Self::Gifs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Favorites => "Favorites",
+            Self::Gifs => "GIFs",
+        }
+    }
+
+    fn matches(self, file: &Wallpaper, favorites: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Favorites => favorites.contains(&file.preference),
+            Self::Gifs => file.is_gif(),
+        }
+    }
+
+    pub fn load() -> Self {
+        match preference_path("gallery-filter.txt")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .as_deref()
+        {
+            Some("favorites") => Self::Favorites,
+            Some("gifs") => Self::Gifs,
+            _ => Self::All,
+        }
+    }
+
+    pub fn save(self) {
+        let value = match self {
+            Self::All => "all",
+            Self::Favorites => "favorites",
+            Self::Gifs => "gifs",
+        };
+        if let Some(path) = preference_path("gallery-filter.txt")
+            && let Err(error) = write_preference(&path, value)
+        {
+            log_event(&format!("BSVI: could not save gallery filter ({error})"));
+        }
+    }
+}
+
+pub fn open_folder() {
+    let Some(folder) = DIRECTORY.get().cloned().filter(|path| path.is_absolute()) else {
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("BSVI wallpaper folder".into())
+        .spawn(move || {
+            let result = std::fs::create_dir_all(&folder).and_then(|()| {
+                let windows = std::env::var_os("SystemRoot")
+                    .ok_or_else(|| std::io::Error::other("Windows directory unavailable"))?;
+                std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+                    .arg(&folder)
+                    .spawn()
+            });
+            if let Err(error) = result {
+                log_event(&format!("BSVI: could not open wallpaper folder ({error})"));
+            }
+        })
+        .is_err()
+    {
+        log_event("BSVI: could not start wallpaper folder worker");
+    }
+}
+
+pub fn gallery(filter: Filter) -> (GalleryItems, Option<String>) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = filter as usize;
+    let files = match &state.gallery_views[slot] {
+        Some(files) => files.clone(),
+        None => {
+            let files: GalleryItems = state
+                .files
+                .iter()
+                .filter(|file| filter.matches(file, &state.favorites))
+                .cloned()
+                .collect();
+            state.gallery_views[slot] = Some(files.clone());
+            files
+        }
+    };
+    let active = state
+        .protagonist
+        .and_then(|person| active_wallpaper(&state, person.index()))
+        .map(|image| image.preference.clone());
+    (files, active)
 }
 
 fn copy_missing(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -352,6 +474,8 @@ pub fn load(default_log_path: &Path) {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = State {
         profiles: [None, None],
         rotated: [None, None],
+        rotation_request: [0; 2],
+        rotation_ready: [false; 2],
         protagonist: None,
         settings: [Protagonist::Jason, Protagonist::Lucia].map(|person| {
             let fallback = Settings {
@@ -365,6 +489,7 @@ pub fn load(default_log_path: &Path) {
                 .unwrap_or(fallback)
         }),
         files: Vec::new(),
+        gallery_views: [None, None, None],
         favorites: std::fs::read_to_string(path.with_file_name("wallpaper-favorites.txt"))
             .map(|data| data.lines().map(str::to_owned).collect())
             .unwrap_or_default(),
@@ -390,8 +515,15 @@ pub fn load(default_log_path: &Path) {
             } else if item.crop.unwrap_or_default() == crop {
                 Some(item.clone())
             } else {
-                cropped_item(item, crop).ok()
+                Some(cropped_item(item, crop))
             };
+        }
+    }
+    for profile in profiles.iter().flatten() {
+        if let Err(error) = profile.base_pixels() {
+            log_event(&format!(
+                "BSVI: saved wallpaper could not be loaded ({error})"
+            ));
         }
     }
     STATE.lock().unwrap_or_else(|e| e.into_inner()).profiles = profiles;
@@ -416,10 +548,37 @@ fn refresh() {
         log_event(&format!("BSVI: wallpaper folder unavailable ({error})"));
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let (old, _) = snapshot();
+    let Ok(mut files) = catalog(directory, &old) else {
         return;
     };
-    let mut paths: Vec<_> = entries
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    sort_gallery(&mut files, &state.favorites);
+    for profile in state.profiles.iter_mut().flatten() {
+        if let Some(item) = files
+            .iter()
+            .find(|item| item.preference == profile.preference)
+            && item.stamp != profile.stamp
+        {
+            *profile = if item.crop.unwrap_or_default() == profile.crop.unwrap_or_default() {
+                item.clone()
+            } else {
+                cropped_item(item, profile.crop.unwrap_or_default())
+            };
+        }
+    }
+    for rotated in &mut state.rotated {
+        if let Some(old) = rotated {
+            *rotated = files.iter().find(|item| item.id == old.id).cloned();
+        }
+    }
+    state.files = files;
+    state.gallery_views = [None, None, None];
+}
+
+fn catalog(directory: &Path, old: &[Arc<Wallpaper>]) -> std::io::Result<Vec<Arc<Wallpaper>>> {
+    let entries = std::fs::read_dir(directory)?;
+    let paths: Vec<_> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             if !entry.file_type().ok()?.is_file() {
@@ -433,53 +592,15 @@ fn refresh() {
             .then_some(path)
         })
         .collect();
-    let favorites = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .favorites
-        .clone();
-    paths.sort_by_cached_key(|path| {
-        let filename = path.file_name().unwrap_or_default().to_string_lossy();
-        (
-            !favorites.contains(&format!("file:{filename}")),
-            filename.to_lowercase(),
-        )
-    });
-    let (old, _) = snapshot();
-    if let Some(path) = PATH.get() {
-        let preferences: Vec<_> = [
-            path.clone(),
-            path.with_file_name("wallpaper-jason.txt"),
-            path.with_file_name("wallpaper-lucia.txt"),
-        ]
-        .into_iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|text| {
-            text.lines()
-                .next()?
-                .strip_prefix("file:")
-                .map(str::to_owned)
-        })
+    let old: std::collections::HashMap<_, _> = old
+        .iter()
+        .map(|item| (item.preference.as_str(), item))
         .collect();
-        paths.sort_by_key(|path| {
-            !path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| preferences.iter().any(|value| value == name))
-        });
-    }
-    if paths.len() > MAX_FILES {
-        log_event("BSVI: only 32 imported wallpapers are shown");
-    }
     let mut files = Vec::new();
     for path in paths {
-        if files.len() == MAX_FILES {
-            break;
-        }
         let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let preference = format!("file:{filename}");
         let Ok(metadata) = path.metadata() else {
             continue;
         };
@@ -487,52 +608,22 @@ fn refresh() {
             log_event(&format!("BSVI: skipped {filename} (over 32 MiB)"));
             continue;
         }
+        let preference = format!("file:{filename}");
         let stamp = metadata
             .modified()
             .ok()
             .map(|modified| (metadata.len(), modified));
+        let crop = read_crop(&path);
         if let Some(existing) = old
-            .iter()
-            .find(|item| item.preference == preference && stamp.is_some() && item.stamp == stamp)
+            .get(preference.as_str())
+            .filter(|item| item.stamp == stamp && item.crop == crop)
         {
-            files.push(existing.clone());
-            continue;
-        }
-        let id = NEXT_ID.load(Ordering::Relaxed);
-        if id >= MAX_IMPORTS_PER_SESSION + 4 {
-            log_event("BSVI: restart the game to load additional new or edited files");
-            continue;
-        }
-        let source = path.clone();
-        let crop = read_crop(&source);
-        match load_wallpaper(&path, crop.unwrap_or_default()) {
-            Ok((pixels, warning, animation)) => {
-                NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                files.push(Arc::new(Wallpaper {
-                    id,
-                    name: path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    warning,
-                    pixels,
-                    animation,
-                    preference,
-                    stamp,
-                    source,
-                    crop,
-                    ready: AtomicBool::new(false),
-                    attempted: AtomicBool::new(false),
-                    blurred: std::array::from_fn(|_| BlurredTexture::default()),
-                }));
-            }
-            Err(error) => log_event(&format!("BSVI: skipped {filename} ({error})")),
+            files.push((*existing).clone());
+        } else {
+            files.push(Arc::new(Wallpaper::new(path, preference, stamp, crop)));
         }
     }
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    sort_gallery(&mut files, &state.favorites);
-    state.files = files;
+    Ok(files)
 }
 
 fn sort_gallery(files: &mut [Arc<Wallpaper>], favorites: &[String]) {
@@ -569,38 +660,113 @@ fn active_wallpaper(state: &State, index: usize) -> Option<&Arc<Wallpaper>> {
     state.profiles[index].as_ref()
 }
 
+struct RotationJob {
+    person: Protagonist,
+    request: usize,
+    choices: Vec<Arc<Wallpaper>>,
+}
+
+static ROTATION_WORKER: OnceLock<Option<std::sync::mpsc::Sender<RotationJob>>> = OnceLock::new();
+
 pub fn rotate_on_open() {
-    use std::{collections::hash_map::RandomState, hash::BuildHasher};
-    static DRAW: AtomicUsize = AtomicUsize::new(0);
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(person) = state.protagonist else {
-        return;
+    let job = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(person) = state.protagonist else {
+            return;
+        };
+        let index = person.index();
+        let settings = state.settings[index];
+        if !settings.enabled || settings.rotation == Rotation::Off {
+            return;
+        }
+        let mut choices: Vec<_> = state
+            .files
+            .iter()
+            .filter(|item| {
+                settings.rotation == Rotation::All || state.favorites.contains(&item.preference)
+            })
+            .cloned()
+            .collect();
+        if choices.len() > 1
+            && let Some(active) = active_wallpaper(&state, index)
+        {
+            choices.retain(|item| item.preference != active.preference);
+        }
+        if choices.is_empty() {
+            return;
+        }
+        state.rotation_request[index] += 1;
+        RotationJob {
+            person,
+            request: state.rotation_request[index],
+            choices,
+        }
     };
-    let index = person.index();
-    if !state.settings[index].enabled
-        || state.settings[index].rotation == Rotation::Off
-        || state.files.is_empty()
-    {
-        return;
+    let worker = ROTATION_WORKER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("BSVI wallpaper rotation".into())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    prepare_rotation(job);
+                }
+            })
+            .ok()?;
+        Some(sender)
+    });
+    if let Some(sender) = worker {
+        let _ = sender.send(job);
     }
-    let mut eligible: Vec<_> = state
-        .files
-        .iter()
-        .filter(|item| {
-            state.settings[index].rotation == Rotation::All
-                || state.favorites.contains(&item.preference)
-        })
-        .collect();
-    if eligible.is_empty() {
-        return;
+}
+
+fn prepare_rotation(mut job: RotationJob) {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher};
+    let index = job.person.index();
+    let random = RandomState::new();
+    while !job.choices.is_empty() {
+        let settings = {
+            let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let settings = state.settings[index];
+            if state.rotation_request[index] != job.request
+                || !settings.enabled
+                || settings.rotation == Rotation::Off
+            {
+                return;
+            }
+            settings
+        };
+        let offset = random.hash_one(job.choices.len()) % job.choices.len() as u64;
+        let item = job.choices.swap_remove(offset as usize);
+        if item.pixels_for(settings.blur).is_err() {
+            log_event(&format!("BSVI: skipped unreadable wallpaper {}", item.name));
+            continue;
+        }
+        if settings.animate_gifs {
+            item.prepare_animation();
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = state.settings[index];
+        if state.rotation_request[index] != job.request
+            || !now.enabled
+            || now.rotation == Rotation::Off
+        {
+            return;
+        }
+        if state.files.iter().any(|file| file.id == item.id)
+            && (now.rotation == Rotation::All || state.favorites.contains(&item.preference))
+        {
+            state.rotated[index] = Some(item);
+            state.rotation_ready[index] = true;
+            return;
+        }
     }
-    if eligible.len() > 1
-        && let Some(active) = active_wallpaper(&state, index)
-    {
-        eligible.retain(|item| item.preference != active.preference);
-    }
-    let random = RandomState::new().hash_one(DRAW.fetch_add(1, Ordering::Relaxed));
-    state.rotated[index] = Some(eligible[(random % eligible.len() as u64) as usize].clone());
+}
+
+pub fn take_rotation_ready() -> bool {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .protagonist
+        .is_some_and(|person| std::mem::take(&mut state.rotation_ready[person.index()]))
 }
 
 pub fn is_favorite(item: &Wallpaper) -> bool {
@@ -629,6 +795,7 @@ pub fn toggle_favorite(item: &Wallpaper) -> std::io::Result<()> {
     save_favorites(&next)?;
     sort_gallery(&mut state.files, &next);
     state.favorites = next;
+    state.gallery_views = [None, None, None];
     Ok(())
 }
 
@@ -654,12 +821,12 @@ pub fn delete(item: &Wallpaper) -> std::io::Result<()> {
         let is_deleted = |value: &Arc<Wallpaper>| value.preference == item.preference;
         if state.rotated[i].as_ref().is_some_and(is_deleted) {
             state.rotated[i] = None;
-            state.profiles[i] = None;
-        } else if state.profiles[i].as_ref().is_some_and(is_deleted) {
-            state.profiles[i] = None;
-        } else {
+            state.rotation_ready[i] = false;
+        }
+        if !state.profiles[i].as_ref().is_some_and(is_deleted) {
             continue;
         }
+        state.profiles[i] = None;
         if let Some(path) = preference_path(person.filename())
             && let Err(error) = write_preference(&path, "")
         {
@@ -669,6 +836,7 @@ pub fn delete(item: &Wallpaper) -> std::io::Result<()> {
         }
     }
     state.files.retain(|file| file.id != item.id);
+    state.gallery_views = [None, None, None];
     state.favorites.retain(|value| value != &item.preference);
     if let Err(error) = save_favorites(&state.favorites) {
         log_event(&format!("BSVI: could not save favorites ({error})"));
@@ -707,6 +875,8 @@ pub fn applied(person: Protagonist, item: &Arc<Wallpaper>) {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.profiles[person.index()] = Some(item.clone());
         state.rotated[person.index()] = None;
+        state.rotation_request[person.index()] += 1;
+        state.rotation_ready[person.index()] = false;
     }
     log_event(&format!(
         "BSVI: wallpaper saved for {} ({})",
@@ -726,13 +896,6 @@ pub fn applied(person: Protagonist, item: &Arc<Wallpaper>) {
 }
 
 pub fn import_directory() -> Result<&'static Path, &'static str> {
-    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.files.len() >= MAX_FILES {
-        return Err("Gallery full. Remove an imported image.");
-    }
-    if NEXT_ID.load(Ordering::Acquire) >= MAX_IMPORTS_PER_SESSION + 4 {
-        return Err("Restart BSVI to import more images.");
-    }
     DIRECTORY
         .get()
         .map(PathBuf::as_path)
@@ -777,50 +940,16 @@ fn parse_crop(data: &str) -> Option<Crop> {
 pub fn editor_image(item: &Wallpaper) -> Result<Image, String> {
     crate::import_image::editor_image(&item.source)
 }
-fn load_wallpaper(
-    path: &Path,
-    crop: Crop,
-) -> Result<(Box<[u8]>, bool, Vec<crate::import_image::GifFrame>), String> {
-    if !crate::import_image::is_gif(path) {
-        let (pixels, warning) = crate::import_image::decode_crop(path, crop)?;
-        return Ok((pixels, warning, Vec::new()));
-    }
-    let (frames, warning) = crate::import_image::gif_frames(path, crop)?;
-    let first = &frames[0].0;
-    let mut pixels = Vec::with_capacity(WIDTH * HEIGHT * 4);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let offset = ((y / 2) * crate::import_image::GIF_WIDTH + x / 2) * 4;
-            pixels.extend_from_slice(&first[offset..offset + 4]);
-        }
-    }
-    Ok((pixels.into_boxed_slice(), warning, frames))
-}
-
-fn cropped_item(item: &Wallpaper, crop: Crop) -> Result<Arc<Wallpaper>, String> {
-    let id = NEXT_ID.load(Ordering::Relaxed);
-    if id >= MAX_IMPORTS_PER_SESSION + 4 {
-        return Err("Restart to edit more images.".into());
-    }
-    let (pixels, _, animation) = load_wallpaper(&item.source, crop)?;
-    NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(Wallpaper {
-        id,
-        name: item.name.clone(),
-        warning: item.warning,
-        pixels,
-        animation,
-        preference: item.preference.clone(),
-        stamp: item.stamp,
-        source: item.source.clone(),
-        crop: Some(crop),
-        ready: AtomicBool::new(false),
-        attempted: AtomicBool::new(false),
-        blurred: std::array::from_fn(|_| BlurredTexture::default()),
-    }))
+fn cropped_item(item: &Wallpaper, crop: Crop) -> Arc<Wallpaper> {
+    Arc::new(Wallpaper::new(
+        item.source.clone(),
+        item.preference.clone(),
+        item.stamp,
+        Some(crop),
+    ))
 }
 pub fn save_crop(item: &Wallpaper, crop: Crop) -> Result<(), String> {
-    let updated = cropped_item(item, crop)?;
+    let updated = cropped_item(item, crop);
     let path = crop_path(&item.source);
     let temp = path.with_extension("bsvi-crop.tmp");
     if let Some(parent) = path.parent() {
@@ -839,26 +968,135 @@ pub fn save_crop(item: &Wallpaper, crop: Crop) -> Result<(), String> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = state.files.iter_mut().find(|old| old.id == item.id) {
         *slot = updated;
+        state.gallery_views = [None, None, None];
     }
     Ok(())
 }
 
 impl Wallpaper {
-    pub fn pixels_for(&self, blur: u8) -> &[u8] {
+    fn new(
+        source: PathBuf,
+        preference: String,
+        stamp: Option<(u64, SystemTime)>,
+        crop: Option<Crop>,
+    ) -> Self {
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: source
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            source,
+            preference,
+            stamp,
+            crop,
+            pixels: OnceLock::new(),
+            ready: AtomicBool::new(false),
+            attempted: AtomicBool::new(false),
+            blurred: std::array::from_fn(|_| BlurredTexture::default()),
+        }
+    }
+
+    pub fn is_gif(&self) -> bool {
+        crate::import_image::is_gif(&self.source)
+    }
+
+    fn base_pixels(&self) -> Result<&[u8], &str> {
+        let crop = self.crop.unwrap_or_default();
+        self.pixels
+            .get_or_init(|| {
+                if self.is_gif() {
+                    let (pixels, _) = crate::import_image::gif_first_frame(&self.source, crop)?;
+                    Ok(crate::import_image::resize_gif_frame(
+                        &pixels, WIDTH, HEIGHT,
+                    ))
+                } else {
+                    crate::import_image::decode_crop(&self.source, crop).map(|(pixels, _)| pixels)
+                }
+            })
+            .as_deref()
+            .map_err(String::as_str)
+    }
+
+    pub fn animation(&self) -> Option<Animation> {
+        cached(&ANIMATION_CACHE, self.id).flatten()
+    }
+
+    pub fn prepare_animation(&self) -> Option<Animation> {
+        if !self.is_gif() {
+            return None;
+        }
+        if let Some(frames) = cached(&ANIMATION_CACHE, self.id) {
+            return frames;
+        }
+        let frames = crate::import_image::gif_frames(&self.source, self.crop.unwrap_or_default())
+            .ok()
+            .and_then(|(frames, _)| (frames.len() > 1).then(|| Arc::from(frames)));
+        insert_cached(&ANIMATION_CACHE, self.id, frames.clone(), CACHED_ANIMATIONS);
+        frames
+    }
+
+    pub fn thumbnail(&self) -> Option<Arc<Thumbnail>> {
+        cached(&THUMBNAIL_CACHE, self.id).flatten()
+    }
+
+    pub fn needs_thumbnail(&self) -> bool {
+        !THUMBNAIL_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _)| *id == self.id)
+    }
+
+    pub fn prepare_thumbnail(&self) {
+        let result = crate::import_image::thumbnail(&self.source, self.crop.unwrap_or_default())
+            .map(|(pixels, warning)| Arc::new(Thumbnail { pixels, warning }));
+        if let Err(error) = &result {
+            log_event(&format!(
+                "BSVI: thumbnail unavailable for {} ({error})",
+                self.name
+            ));
+        }
+        insert_cached(&THUMBNAIL_CACHE, self.id, result.ok(), THUMBNAILS);
+    }
+
+    pub fn pixels_for(&self, blur: u8) -> Result<&[u8], &'static str> {
+        let pixels = self
+            .base_pixels()
+            .map_err(|_| "wallpaper could not be decoded")?;
         let step = usize::from(normalize_blur(blur) / BLUR_STEP);
         if step == 0 {
-            return &self.pixels;
+            return Ok(pixels);
         }
-        // Keep the slider's maximum softer: at 50% this gives a 6 px radius.
-        self.blurred[step - 1].pixels.get_or_init(|| {
-            blur_image(
-                &self.pixels,
-                WIDTH,
-                HEIGHT,
-                (step * 12).div_ceil(BLUR_LEVELS),
-            )
-        })
+        Ok(self.blurred[step - 1]
+            .pixels
+            .get_or_init(|| blur_image(pixels, WIDTH, HEIGHT, (step * 12).div_ceil(BLUR_LEVELS))))
     }
+}
+
+fn cached<T: ?Sized>(cache: &GalleryCache<T>, id: usize) -> Option<Option<Arc<T>>> {
+    let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let index = cache.iter().position(|(key, _)| *key == id)?;
+    let entry = cache.remove(index)?;
+    let value = entry.1.clone();
+    cache.push_back(entry);
+    Some(value)
+}
+
+fn insert_cached<T: ?Sized>(
+    cache: &GalleryCache<T>,
+    id: usize,
+    value: Option<Arc<T>>,
+    limit: usize,
+) {
+    let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = cache.iter().position(|(key, _)| *key == id) {
+        cache.remove(index);
+    } else if cache.len() == limit {
+        cache.pop_front();
+    }
+    cache.push_back((id, value));
 }
 
 pub(crate) fn blur_image(source: &[u8], width: usize, height: usize, radius: usize) -> Box<[u8]> {
@@ -906,4 +1144,92 @@ pub(crate) fn blur_image(source: &[u8], width: usize, height: usize, radius: usi
         pass(&scratch, &mut current, width, height, false, radius);
     }
     current.into_boxed_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_gallery_indexes_all_files_and_opens_past_the_old_session_limit() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("bsvi-gallery-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let png = include_bytes!("../assets/icons/bsvi.png");
+        for index in 0..220 {
+            std::fs::write(directory.join(format!("wallpaper-{index:03}.png")), png).unwrap();
+        }
+        let gif = [
+            71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 0, 0, 0, 0, 255, 44, 0, 0, 0, 0, 1,
+            0, 1, 0, 0, 2, 2, 68, 1, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 76, 1, 0, 59,
+        ];
+        for index in 0..12 {
+            std::fs::write(directory.join(format!("animated-{index:02}.gif")), gif).unwrap();
+        }
+        let mut files = catalog(&directory, &[]).unwrap();
+        assert_eq!(files.len(), 232);
+        assert!(files.iter().all(|item| item.pixels.get().is_none()));
+        let favorites = vec!["file:wallpaper-219.png".to_owned()];
+        sort_gallery(&mut files, &favorites);
+        assert_eq!(files[0].preference, favorites[0]);
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| Filter::Favorites.matches(file, &favorites))
+                .count(),
+            1
+        );
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| Filter::Gifs.matches(file, &favorites))
+                .count(),
+            12
+        );
+
+        for item in files.iter().filter(|item| !item.is_gif()).take(72) {
+            item.prepare_thumbnail();
+            assert_eq!(
+                item.thumbnail().unwrap().pixels.len(),
+                THUMB_WIDTH * THUMB_HEIGHT * 4
+            );
+            assert!(item.pixels.get().is_none());
+            assert_eq!(item.pixels_for(0).unwrap().len(), WIDTH * HEIGHT * 4);
+        }
+        assert!(files[0].needs_thumbnail());
+        let animated = files.iter().find(|item| item.is_gif()).unwrap();
+        animated.prepare_thumbnail();
+        assert!(animated.thumbnail().is_some());
+        assert!(animated.animation().is_none());
+        let frames = animated.prepare_animation().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_ne!(frames[0].0, frames[1].0);
+
+        let selected = &files[0];
+        std::fs::write(crop_path(&selected.source), "700 500 150").unwrap();
+        let rescanned = catalog(&directory, &files).unwrap();
+        let rescanned = rescanned
+            .iter()
+            .find(|item| item.preference == selected.preference)
+            .unwrap();
+        assert_eq!(
+            rescanned.crop,
+            Some(Crop {
+                x: 700,
+                y: 500,
+                zoom: 150
+            })
+        );
+        assert_ne!(rescanned.id, selected.id);
+
+        for item in files {
+            std::fs::remove_file(&item.source).unwrap();
+        }
+        std::fs::remove_file(directory.join("wallpaper-219.png.bsvi-crop")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }
