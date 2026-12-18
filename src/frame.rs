@@ -43,6 +43,7 @@ struct Display {
     gallery_menu: Option<usize>,
     updated_notice: bool,
     update: UpdateStatus,
+    install: update::Install,
     update_panel: Option<UpdatePanel>,
     refreshing: bool,
     blur_draft: Option<u8>,
@@ -50,7 +51,7 @@ struct Display {
     wallpaper_error: Option<&'static str>,
     prompt: Option<Prompt>,
     notice: Option<std::time::Instant>,
-    actions: Option<WallpaperAction>,
+    actions: Option<ContextAction>,
     editor: Option<Editor>,
     ringtones: Option<Ringtones>,
 }
@@ -65,6 +66,7 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display {
     gallery_menu: None,
     updated_notice: false,
     update: UpdateStatus::Checking,
+    install: update::Install::Idle,
     update_panel: None,
     refreshing: false,
     blur_draft: None,
@@ -91,14 +93,15 @@ struct UpdatePanel {
 
 impl UpdatePanel {
     fn new(tag: String) -> Self {
+        let install = update::install_status();
         Self {
-            pending: Some(update::notes(tag.clone())),
+            pending: (!install.in_progress()).then(|| update::notes(tag.clone())),
             tag,
             notes: Vec::new(),
             scroll: 0,
             focus: 0,
             confirm: false,
-            install: update::install_status(),
+            install,
         }
     }
 
@@ -178,12 +181,21 @@ fn release_lines(body: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WallpaperAction {
-    Apply,
-    Crop,
-    More,
-    Manage(usize),
+enum ContextAction {
+    Menu(usize),
     Delete(bool),
+}
+
+impl ContextAction {
+    fn navigate(self, pressed: u16, rows: usize) -> Self {
+        match (self, pressed) {
+            (Self::Menu(index), 1) => Self::Menu(index.saturating_sub(1)),
+            (Self::Menu(index), 2) => Self::Menu((index + 1).min(rows - 1)),
+            (Self::Delete(_), 4) => Self::Delete(false),
+            (Self::Delete(_), 8) => Self::Delete(true),
+            _ => self,
+        }
+    }
 }
 
 pub fn take_wallpaper_deleted() -> bool {
@@ -201,7 +213,7 @@ struct Ringtones {
         Receiver<Result<Option<ringtone_native::Clip>, ringtone_native::SelectionError>>,
         Option<String>,
     )>,
-    actions: Option<bool>,
+    actions: Option<ContextAction>,
     trim: Option<RingtoneTrim>,
 }
 
@@ -351,14 +363,50 @@ impl Ringtones {
         if self.pending.is_some() {
             return;
         }
+        let name = self
+            .selected
+            .checked_sub(1)
+            .and_then(|index| self.files.get(index))
+            .cloned();
+        match self.actions {
+            Some(ContextAction::Menu(1)) => {
+                self.actions = Some(ContextAction::Delete(false));
+                return;
+            }
+            Some(ContextAction::Delete(false)) => {
+                self.actions = Some(ContextAction::Menu(1));
+                return;
+            }
+            Some(ContextAction::Delete(true)) => {
+                if let Some(name) = name.as_deref() {
+                    ringtone_preview::stop();
+                    self.actions = None;
+                    self.status = Some(match ringtone_native::delete(name) {
+                        Ok(()) => {
+                            self.files.retain(|file| file != name);
+                            self.selected = self.selected.min(self.files.len());
+                            self.first = self.first.clamp(
+                                self.selected.saturating_sub(RINGTONE_ROWS - 1),
+                                self.selected,
+                            );
+                            "Ringtone deleted."
+                        }
+                        Err(error) => {
+                            log_event(&format!(
+                                "BSVI ringtone: could not delete {name:?} ({error})"
+                            ));
+                            "Could not delete ringtone."
+                        }
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(person) = wallpaper::protagonist() else {
             self.status = Some("Character unavailable.");
             return;
         };
-        let name = self
-            .selected
-            .checked_sub(1)
-            .map(|index| self.files[index].clone());
         let mut clip = None;
         if let Some(file) = &name {
             if let Some(trim) = &self.trim {
@@ -370,24 +418,15 @@ impl Ringtones {
                     return;
                 }
                 clip = Some(trim.clip);
-            } else {
-                match self.actions {
-                    None => {
-                        self.status = None;
-                        self.actions = Some(false);
-                        return;
-                    }
-                    Some(true) => {
-                        self.status = None;
-                        ringtone_preview::stop();
-                        self.trim = Some(RingtoneTrim::open(
-                            file.clone(),
-                            ringtone_native::saved_clip(person, file),
-                        ));
-                        return;
-                    }
-                    Some(false) => {}
-                }
+            } else if self.actions.is_some() {
+                self.actions = None;
+                self.status = None;
+                ringtone_preview::stop();
+                self.trim = Some(RingtoneTrim::open(
+                    file.clone(),
+                    ringtone_native::saved_clip(person, file),
+                ));
+                return;
             }
         }
         match ringtone_native::select(person, name.clone(), clip) {
@@ -457,14 +496,10 @@ impl Ringtones {
         if let Some(trim) = &mut self.trim {
             return trim.update(pressed, held) || changed;
         }
-        if let Some(adjust) = self.actions {
-            let next = match pressed {
-                1 => false,
-                2 => true,
-                _ => adjust,
-            };
+        if let Some(action) = self.actions {
+            let next = action.navigate(pressed, 2);
             self.actions = Some(next);
-            return changed || next != adjust;
+            return changed || next != action;
         }
         let next = match pressed {
             1 => self.selected.saturating_sub(1),
@@ -546,6 +581,10 @@ impl GalleryPreview {
             return;
         }
         self.next = crate::import_image::next_gif_tick(now, self.next, self.interval);
+        self.draw_current(now);
+    }
+
+    fn draw_current(&mut self, now: std::time::Instant) {
         let index = crate::import_image::gif_frame_at(
             &self.frames,
             (now - self.started).as_millis() as u64,
@@ -567,7 +606,8 @@ impl GalleryPreview {
             &self.item,
             true,
             self.applied,
-            Some((&self.frames[index].0, self.quality)),
+            self.quality,
+            Some(&self.frames[index].0),
         );
         let mut rgba = vec![0; (PREVIEW_PITCH * PREVIEW_HEIGHT) as usize];
         for (source, target) in row_pixels
@@ -612,7 +652,8 @@ pub fn open() -> bool {
     update::refresh();
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     display.update = update::status();
-    display.updated_notice = false;
+    display.install = update::install_status();
+    display.updated_notice = update::take_updated_notice();
     display.gallery_filter = wallpaper::Filter::load();
     display.gallery_header = None;
     display.gallery_menu = None;
@@ -628,7 +669,7 @@ pub fn open() -> bool {
     display.editor = None;
     display.ringtones = None;
     display.refreshing = true;
-    let mut loading = template(HOME, HOME_PT).to_vec();
+    let mut loading = home_pixels(&display, Screen::Home);
     label(
         &mut loading,
         256,
@@ -686,7 +727,9 @@ pub fn gallery_selection() -> Option<Arc<Wallpaper>> {
         || display.gallery_menu.is_some()
         || display.prompt.is_some()
         || display.editor.is_some()
-        || display.actions != Some(WallpaperAction::Apply)
+        || display.actions.is_some()
+        || display.update_panel.is_some()
+        || display.refreshing
     {
         return None;
     }
@@ -730,10 +773,7 @@ pub fn refresh_screen() {
 
 pub fn gallery_apply_failed() {
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(display.screen, Screen::Gallery { .. })
-        && found()
-        && display.actions == Some(WallpaperAction::Apply)
-    {
+    if matches!(display.screen, Screen::Gallery { .. }) && found() && display.actions.is_none() {
         display.wallpaper_error = Some("Could not apply wallpaper.");
         let (files, active) = wallpaper::gallery(display.gallery_filter);
         let screen = display.screen;
@@ -748,8 +788,18 @@ pub fn refresh_gallery() {
         return;
     }
     display.actions = None;
+    display.wallpaper_error = None;
     let (files, active) = wallpaper::gallery(display.gallery_filter);
     show(&mut display, screen, &files, active.as_deref());
+}
+
+pub fn confirms_return_to_game() -> bool {
+    DISPLAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_panel
+        .as_ref()
+        .is_some_and(|panel| panel.install == update::Install::Ready)
 }
 
 pub fn confirm() {
@@ -801,10 +851,6 @@ pub fn confirm() {
         if display.refreshing {
             return;
         }
-        if display.actions == Some(WallpaperAction::More) && files.get(selected).is_some() {
-            open_wallpaper_options(&mut display, &files, active.as_deref());
-            return;
-        }
     }
     if let Some(editor) = display.editor.as_mut() {
         if editor.image.is_none() || editor.save_requested {
@@ -853,8 +899,12 @@ pub fn confirm() {
                 }
             }
             Screen::Settings(SETTINGS_UPDATE) => {
-                if let UpdateStatus::Available(tag) = &display.update {
-                    display.update_panel = Some(UpdatePanel::new(tag.clone()));
+                let tag = update::install_target().or_else(|| match &display.update {
+                    UpdateStatus::Available(tag) => Some(tag.clone()),
+                    _ => None,
+                });
+                if let Some(tag) = tag {
+                    display.update_panel = Some(UpdatePanel::new(tag));
                 }
             }
             Screen::HomeRingtones if !display.refreshing => {
@@ -876,7 +926,7 @@ pub fn confirm() {
             }
             Screen::Gallery { selected, scroll } if selected < files.len() => {
                 match display.actions {
-                    Some(WallpaperAction::Crop) => {
+                    Some(ContextAction::Menu(0)) => {
                         let item = files[selected].clone();
                         display.editor = Some(Editor {
                             crop: item.crop.unwrap_or_default(),
@@ -889,20 +939,25 @@ pub fn confirm() {
                             next_move: std::time::Instant::now(),
                         });
                     }
-                    Some(WallpaperAction::Delete(false)) => {
-                        display.actions = Some(WallpaperAction::Manage(0));
+                    Some(ContextAction::Delete(false)) => {
+                        display.actions = Some(ContextAction::Menu(2));
                     }
-                    Some(WallpaperAction::Manage(0)) => {
+                    Some(ContextAction::Menu(1)) => {
                         if let Err(error) = wallpaper::toggle_favorite(&files[selected]) {
                             log_event(&format!("BSVI: could not save favorite ({error})"));
                             display.wallpaper_error = Some("Could not save favorite.");
                         } else {
                             let item = &files[selected];
                             let (files, active) = wallpaper::gallery(display.gallery_filter);
-                            let selected = files
+                            let selected = if let Some(index) = files
                                 .iter()
                                 .position(|candidate| Arc::ptr_eq(candidate, item))
-                                .unwrap_or(selected.min(files.len()));
+                            {
+                                index
+                            } else {
+                                display.actions = None;
+                                selected.min(files.len())
+                            };
                             let screen = Screen::Gallery {
                                 selected,
                                 scroll: follow_focus(selected, scroll, files.len() + 1),
@@ -912,17 +967,15 @@ pub fn confirm() {
                             return;
                         }
                     }
-                    Some(WallpaperAction::Manage(1)) => {
-                        display.actions = Some(WallpaperAction::Delete(false))
+                    Some(ContextAction::Menu(2)) => {
+                        display.actions = Some(ContextAction::Delete(false))
                     }
-                    Some(WallpaperAction::Manage(_)) => {
-                        display.actions = Some(WallpaperAction::More)
-                    }
-                    Some(WallpaperAction::Delete(true)) => {
+                    Some(ContextAction::Delete(true)) => {
                         match wallpaper::delete(&files[selected]) {
                             Ok(()) => {
                                 WALLPAPER_DELETED.store(true, Ordering::Release);
                                 display.actions = None;
+                                display.wallpaper_error = None;
                                 display.screen = Screen::Gallery {
                                     selected,
                                     scroll: follow_focus(selected, scroll, files.len()),
@@ -934,12 +987,12 @@ pub fn confirm() {
                             }
                             Err(error) => {
                                 log_event(&format!("BSVI: could not delete wallpaper ({error})"));
-                                display.actions = Some(WallpaperAction::Manage(1));
+                                display.actions = Some(ContextAction::Menu(2));
                                 display.wallpaper_error = Some("Could not delete wallpaper.");
                             }
                         }
                     }
-                    _ => display.actions = Some(WallpaperAction::Apply),
+                    _ => return,
                 }
             }
             _ => return,
@@ -970,12 +1023,15 @@ pub fn back() -> bool {
         return true;
     }
     let ringtone_back = display.ringtones.as_mut().is_some_and(|list| {
+        if matches!(list.actions, Some(ContextAction::Delete(_))) {
+            list.actions = Some(ContextAction::Menu(1));
+            return true;
+        }
         list.pending.is_some() || list.trim.take().is_some() || list.actions.take().is_some()
     });
     display.wallpaper_error = None;
     let nested = match display.actions {
-        Some(WallpaperAction::Delete(_)) => Some(WallpaperAction::Manage(1)),
-        Some(WallpaperAction::Manage(_)) => Some(WallpaperAction::More),
+        Some(ContextAction::Delete(_)) => Some(ContextAction::Menu(2)),
         _ => None,
     };
     let next = if let Some(action) = nested {
@@ -1020,6 +1076,17 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
     }) {
         display.preview = None;
         display.preview_attempt = None;
+    } else if let Some(preview) = &mut display.preview
+        && let Screen::Gallery { selected, scroll } = screen
+    {
+        let applied = wallpaper::is_selected(&preview.item, active);
+        let origin = gallery_card_origin(selected, scroll);
+        if preview.applied != applied || preview.origin != origin {
+            preview.applied = applied;
+            preview.origin = origin;
+            preview.card = None;
+            preview.draw_current(std::time::Instant::now());
+        }
     }
     let frame = if let Some(ringtones) = &display.ringtones {
         draw_ringtones(ringtones)
@@ -1029,6 +1096,7 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
             display.blur_draft,
             display.settings_focus,
             &display.update,
+            display.install,
         )
     } else {
         render(display, screen, files, active)
@@ -1051,10 +1119,14 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
         Some(draw_gallery_menu(frame, action))
     } else if let Some(prompt) = &display.prompt {
         Some(draw_prompt(frame, prompt))
-    } else if display.notice.is_some() && matches!(screen, Screen::Gallery { .. }) {
+    } else if matches!(screen, Screen::Gallery { .. })
+        && let Some(message) = display
+            .wallpaper_error
+            .or_else(|| display.notice.map(|_| "Wallpaper added."))
+    {
         let mut pixels = frame.rgba.clone();
-        panel(&mut pixels, 110, 938, 292, 52, 14, [37, 32, 49, 255]);
-        label(&mut pixels, 256, 950, tr("Wallpaper added."), 21);
+        panel(&mut pixels, 66, 907, 380, 52, 14, [37, 32, 49, 255]);
+        centered_row_text(&mut pixels, 78, 933, 356, tr(message), 22, [247; 4]);
         Some(finish_frame(pixels))
     } else {
         Some(frame)
@@ -1080,12 +1152,13 @@ fn template(english: &'static [u8], pt: &'static [u8]) -> &'static [u8] {
 }
 const CROP_WARNING: &[u8; 40 * 38 * 4] =
     include_bytes!(concat!(env!("OUT_DIR"), "/crop-warning.rgba"));
-const ANIMATION_WARNING: &[u8; 40 * 38 * 4] =
+const RED_WARNING: &[u8; 40 * 38 * 4] =
     include_bytes!(concat!(env!("OUT_DIR"), "/animation-warning.rgba"));
 const GLYPHS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs.bin"));
 
 const VIEW_TOP: usize = 143;
-const VIEW_HEIGHT: usize = 827;
+const VIEW_HEIGHT: usize = 797;
+const GALLERY_FOOTER_TOP: usize = 950;
 const CARD_HEIGHT: usize = 405;
 const CARD_WIDTH: usize = 222;
 const ROW_PITCH: usize = 424;
@@ -1106,10 +1179,11 @@ fn follow_focus(selected: usize, scroll: usize, count: usize) -> usize {
         .min(content_height(count).saturating_sub(VIEW_HEIGHT))
 }
 
-fn open_wallpaper_options(display: &mut Display, files: &[Arc<Wallpaper>], active: Option<&str>) {
-    display.wallpaper_error = None;
-    display.actions = Some(WallpaperAction::Manage(0));
-    show(display, display.screen, files, active);
+fn gallery_card_origin(selected: usize, scroll: usize) -> [u32; 2] {
+    [
+        (20 + selected % 2 * 238) as u32,
+        (VIEW_TOP + selected / 2 * ROW_PITCH - scroll) as u32,
+    ]
 }
 
 fn open_gallery_options(display: &mut Display, files: &[Arc<Wallpaper>], active: Option<&str>) {
@@ -1161,7 +1235,7 @@ fn gallery_preview_target<'a>(
     };
     let top = (selected / 2 * ROW_PITCH).checked_sub(scroll)?;
     files.get(selected).filter(|item| {
-        item.is_gif()
+        item.is_animated()
             && top + CARD_HEIGHT <= VIEW_HEIGHT
             && display.editor.is_none()
             && display.actions.is_none()
@@ -1175,17 +1249,133 @@ fn gallery_preview_target<'a>(
 }
 
 fn draw_gallery_menu(base: Arc<Frame>, selected: usize) -> Arc<Frame> {
-    draw_wallpaper_menu(
+    draw_context_menu(
         base.rgba.clone(),
         tr("Gallery options"),
-        [
-            ("Open folder", WallpaperMenuIcon::Folder),
-            ("Reload files", WallpaperMenuIcon::Reload),
-            ("Back", WallpaperMenuIcon::Back),
+        &[
+            ("Open folder", ContextIcon::Folder),
+            ("Reload files", ContextIcon::Reload),
+            ("Back", ContextIcon::Back),
         ],
         selected,
-        true,
     )
+}
+
+const UPDATE_AMBER: [u8; 4] = [240, 196, 127, 255];
+const UPDATE_GREEN: [u8; 4] = [172, 224, 189, 255];
+const HOME_SECONDARY: [u8; 4] = [189, 185, 200, 255];
+
+fn home_pixels(display: &Display, screen: Screen) -> Vec<u8> {
+    let base = match screen {
+        Screen::HomeSettings => template(HOME_SETTINGS, HOME_SETTINGS_PT),
+        Screen::HomeRingtones => template(HOME_RINGTONES, HOME_RINGTONES_PT),
+        _ => template(HOME, HOME_PT),
+    };
+    let mut pixels = base.to_vec();
+    let wallpaper = wallpaper::selected();
+    let wallpaper_name = match wallpaper.as_deref() {
+        Some(item) => item.name.as_str(),
+        None if !wallpaper::enabled() => tr("Custom wallpapers disabled"),
+        None => tr("Original wallpaper"),
+    };
+    let ringtone = wallpaper::protagonist().and_then(ringtone_native::active_name);
+    let ringtone_name = ringtone
+        .as_deref()
+        .map(|name| {
+            std::path::Path::new(name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(name)
+        })
+        .unwrap_or_else(|| tr("Original ringtone"));
+    draw_home_entry(
+        &mut pixels,
+        150,
+        tr("Wallpapers"),
+        Some((wallpaper_name, HOME_SECONDARY, false)),
+    );
+    draw_home_entry(
+        &mut pixels,
+        241,
+        tr("Ringtones"),
+        Some((ringtone_name, HOME_SECONDARY, false)),
+    );
+
+    let (detail, color, check) = match display.install {
+        update::Install::Ready if cfg!(feature = "simulate-update") => {
+            (Some(tr("Simulation complete").into()), UPDATE_AMBER, false)
+        }
+        update::Install::Ready => (
+            Some(tr("Restart the game to install").into()),
+            UPDATE_AMBER,
+            false,
+        ),
+        update::Install::Downloading(_) => {
+            (Some(tr("Downloading update.").into()), LAVENDER, false)
+        }
+        _ if display.updated_notice => (
+            Some(format!(
+                "{} v{}",
+                tr("Updated to"),
+                env!("BSVI_INSTALLED_VERSION")
+            )),
+            UPDATE_GREEN,
+            true,
+        ),
+        _ => match &display.update {
+            UpdateStatus::Available(tag) => (Some(release_label(tag)), LAVENDER, false),
+            _ => (None, LAVENDER, false),
+        },
+    };
+    draw_home_entry(
+        &mut pixels,
+        386,
+        tr("Settings"),
+        detail.as_deref().map(|detail| (detail, color, check)),
+    );
+    pixels
+}
+
+fn draw_home_entry(
+    pixels: &mut [u8],
+    top: usize,
+    title: &str,
+    detail: Option<(&str, [u8; 4], bool)>,
+) {
+    let middle = top + if detail.is_some() { 27 } else { 41 };
+    draw_row_mask(
+        pixels,
+        83,
+        middle,
+        362,
+        crate::unicode_text::mask_sized_bold(title, 362, 27),
+        [247; 4],
+    );
+    if let Some((text, color, check)) = detail {
+        let middle = top + 57;
+        let x = if check {
+            for x in 84..98 {
+                let y = if x < 89 {
+                    middle + x - 84
+                } else {
+                    middle + 13 - (x - 80)
+                };
+                panel(pixels, x, y, 1, 2, 0, color);
+            }
+            107
+        } else {
+            83
+        };
+        let width = 445 - x;
+        draw_row_mask(
+            pixels,
+            x,
+            middle,
+            width,
+            crate::unicode_text::mask_sized(text, width, false, 20),
+            color,
+        );
+    }
 }
 
 fn render(
@@ -1195,28 +1385,9 @@ fn render(
     active: Option<&str>,
 ) -> Arc<Frame> {
     let Screen::Gallery { selected, scroll } = screen else {
-        let pixels = match screen {
-            Screen::HomeSettings => template(HOME_SETTINGS, HOME_SETTINGS_PT),
-            Screen::HomeRingtones => template(HOME_RINGTONES, HOME_RINGTONES_PT),
-            _ => template(HOME, HOME_PT),
-        };
-        let mut pixels = pixels.to_vec();
-        if let UpdateStatus::Available(tag) = &display.update {
-            menu_icon(&mut pixels, 416, 419, 4, LAVENDER);
-            panel(&mut pixels, 245, 140, 244, 38, 12, [123, 78, 174, 255]);
-            let text = format!("↑ {}", release_label(tag));
-            centered_row_text(&mut pixels, 255, 159, 224, &text, 21, [247; 4]);
-        }
-        if display.updated_notice {
-            const PITCH: usize = WIDTH * 4;
-            pixels.copy_within(218 * PITCH..474 * PITCH, 292 * PITCH);
-            panel(&mut pixels, 0, 198, WIDTH, 94, 0, BACKGROUND);
-            panel(&mut pixels, 19, 213, 474, 62, 12, [38, 67, 54, 255]);
-            let notice = format!("{} v{}", tr("Updated to"), env!("BSVI_INSTALLED_VERSION"));
-            centered_row_text(&mut pixels, 36, 244, 442, &notice, 24, [185, 239, 202, 255]);
-        }
-        return finish_frame(pixels);
+        return finish_frame(home_pixels(display, screen));
     };
+    let quality = wallpaper::settings().quality;
     let mut pixels = template(GALLERY, GALLERY_PT).to_vec();
     panel(&mut pixels, 20, 128, 472, 2, 0, [61, 57, 73, 255]);
     for (index, filter) in wallpaper::Filter::OPTIONS.into_iter().enumerate() {
@@ -1277,6 +1448,7 @@ fn render(
                     item,
                     index == selected && display.gallery_header.is_none(),
                     wallpaper::is_selected(item, active),
+                    quality,
                     None,
                 );
             } else if index == files.len() {
@@ -1293,14 +1465,45 @@ fn render(
             pixels[dst..dst + WIDTH * 4].copy_from_slice(&row_pixels[src..src + WIDTH * 4]);
         }
     }
-    centered_row_text(
+    panel(
         &mut pixels,
-        19,
-        995,
-        474,
-        tr("LB / RB or Q / Tab: tabs"),
-        18,
-        [188, 181, 204, 255],
+        0,
+        GALLERY_FOOTER_TOP,
+        WIDTH,
+        1024 - GALLERY_FOOTER_TOP,
+        0,
+        BACKGROUND,
+    );
+    panel(
+        &mut pixels,
+        23,
+        GALLERY_FOOTER_TOP,
+        466,
+        1,
+        0,
+        [61, 57, 73, 255],
+    );
+    let show_actions = display.gallery_header.is_none() && files.get(selected).is_some();
+    if show_actions {
+        for (left, hint) in [(28, "Confirm: Apply"), (260, "X / B: Options")] {
+            let text = tr(hint);
+            draw_row_mask(
+                &mut pixels,
+                left,
+                GALLERY_FOOTER_TOP + 23,
+                224,
+                crate::unicode_text::mask_sized(text, 224, true, 19),
+                HOME_SECONDARY,
+            );
+        }
+    }
+    draw_row_mask(
+        &mut pixels,
+        28,
+        GALLERY_FOOTER_TOP + if show_actions { 50 } else { 36 },
+        456,
+        crate::unicode_text::mask_sized(tr("LB / RB or Q / Tab: tabs"), 456, true, 19),
+        HOME_SECONDARY,
     );
     let height = content_height(count);
     if height > VIEW_HEIGHT {
@@ -1639,22 +1842,37 @@ fn draw_ringtones(list: &Ringtones) -> Arc<Frame> {
             if list.selected == 0 {
                 "Confirm · Restore original"
             } else {
-                "Confirm · Ringtone options"
+                "Confirm · Apply and listen"
             },
-            "Custom audio plays in the Dreamy slot.",
+            if list.selected == 0 {
+                "Custom audio plays in the Dreamy slot."
+            } else {
+                "X / B: Options"
+            },
         )
     };
     ringtone_text(&mut pixels, 24, 929, 464, tr(action), WHITE, false);
     if !hint.is_empty() {
         ringtone_text(&mut pixels, 24, 968, 464, tr(hint), MUTED, false);
     }
-    let frame = finish_frame(pixels);
-    if let (Some(adjust), Some(name)) = (list.actions, name) {
-        if list.pending.is_none() && list.status.is_none() {
-            return draw_actions(frame, name, adjust, true);
+    match list.actions {
+        Some(ContextAction::Menu(selected)) => {
+            return draw_context_menu(
+                pixels,
+                list.status.map(tr).or(name).unwrap_or(""),
+                &[
+                    ("Adjust clip", ContextIcon::Clip),
+                    ("Delete", ContextIcon::Delete),
+                ],
+                selected,
+            );
         }
+        Some(ContextAction::Delete(focus)) => {
+            return draw_delete_confirmation(pixels, "Delete ringtone?", focus);
+        }
+        None => {}
     }
-    frame
+    finish_frame(pixels)
 }
 
 fn ringtone_text(
@@ -1883,7 +2101,31 @@ fn centered_row_text(
     size: usize,
     color: [u8; 4],
 ) {
-    if let Some(mask) = crate::unicode_text::mask_sized(text, width, false, size) {
+    let mask = crate::unicode_text::mask_sized(text, width, false, size);
+    if mask.is_none() {
+        ringtone_text(
+            pixels,
+            x,
+            middle.saturating_sub(14),
+            width,
+            text,
+            color,
+            false,
+        );
+    } else {
+        draw_row_mask(pixels, x, middle, width, mask, color);
+    }
+}
+
+fn draw_row_mask(
+    pixels: &mut [u8],
+    x: usize,
+    middle: usize,
+    width: usize,
+    mask: Option<Vec<u8>>,
+    color: [u8; 4],
+) {
+    if let Some(mask) = mask {
         let mut rows = mask.chunks_exact(width);
         let visible = |row: &[u8]| row.iter().any(|&alpha| alpha != 0);
         if let (Some(first), Some(last)) = (rows.clone().position(visible), rows.rposition(visible))
@@ -1898,16 +2140,6 @@ fn centered_row_text(
                 color,
             );
         }
-    } else {
-        ringtone_text(
-            pixels,
-            x,
-            middle.saturating_sub(14),
-            width,
-            text,
-            color,
-            false,
-        );
     }
 }
 
@@ -1950,6 +2182,7 @@ fn draw_settings(
     draft: Option<u8>,
     focus: Option<usize>,
     update: &UpdateStatus,
+    install: update::Install,
 ) -> Arc<Frame> {
     let mut pixels = template(SETTINGS, SETTINGS_PT).to_vec();
     let settings = wallpaper::settings();
@@ -2044,23 +2277,30 @@ fn draw_settings(
         );
     }
     if selected != SETTINGS_LANGUAGE || !dropdown_open {
-        let (text, detail, icon, icon_color) = match update {
-            UpdateStatus::Available(tag) => {
-                ("View update", Some(release_label(tag)), "↗", LAVENDER)
+        let (text, detail, icon, icon_color) = match install {
+            update::Install::Ready if cfg!(feature = "simulate-update") => {
+                ("Simulation complete", None, "i", UPDATE_AMBER)
             }
-            UpdateStatus::Current => (
-                "You're on the latest version",
-                Some(format!("v{}", env!("BSVI_INSTALLED_VERSION"))),
-                "✓",
-                [173, 225, 192, 255],
-            ),
-            UpdateStatus::Checking => ("Checking for updates…", None, "⟳", LAVENDER),
-            UpdateStatus::Unavailable => (
-                "Couldn't check for updates",
-                None,
-                "⟳",
-                [156, 144, 175, 255],
-            ),
+            update::Install::Ready => ("Restart the game to install", None, "!", UPDATE_AMBER),
+            update::Install::Downloading(_) => ("Downloading update.", None, "↓", LAVENDER),
+            _ => match update {
+                UpdateStatus::Available(tag) => {
+                    ("View update", Some(release_label(tag)), "↗", LAVENDER)
+                }
+                UpdateStatus::Current => (
+                    "You're on the latest version",
+                    Some(format!("v{}", env!("BSVI_INSTALLED_VERSION"))),
+                    "✓",
+                    [173, 225, 192, 255],
+                ),
+                UpdateStatus::Checking => ("Checking for updates…", None, "⟳", LAVENDER),
+                UpdateStatus::Unavailable => (
+                    "Couldn't check for updates",
+                    None,
+                    "⟳",
+                    [156, 144, 175, 255],
+                ),
+            },
         };
         let focused = selected == SETTINGS_UPDATE;
         panel(
@@ -2130,7 +2370,7 @@ fn draw_update_panel(base: Arc<Frame>, state: &UpdatePanel) -> Arc<Frame> {
         14,
         [39, 37, 53, 255],
     );
-    let warning = |pixels: &mut [u8], x, top| paint_indicator(pixels, x, top, ANIMATION_WARNING);
+    let warning = |pixels: &mut [u8], x, top| paint_indicator(pixels, x, top, RED_WARNING);
     if state.confirm {
         warning(&mut pixels, 38, y + 15);
         centered_row_text(
@@ -2198,29 +2438,29 @@ fn draw_update_panel(base: Arc<Frame>, state: &UpdatePanel) -> Arc<Frame> {
                 );
             }
             Install::Ready => {
-                let message = if cfg!(feature = "simulate-update") {
-                    ["Simulation complete", "No files were changed."]
+                let simulation = cfg!(feature = "simulate-update");
+                let title = if simulation {
+                    "Simulation complete"
                 } else {
-                    ["Update ready", "Close the game to install."]
+                    "Download complete"
                 };
-                ringtone_text(
-                    &mut pixels,
-                    42,
-                    y + 76,
-                    428,
-                    tr(message[0]),
-                    [173, 225, 192, 255],
-                    true,
-                );
-                ringtone_text(
-                    &mut pixels,
-                    42,
-                    y + 111,
-                    428,
-                    tr(message[1]),
-                    [247; 4],
-                    true,
-                );
+                let description: &[&str] = if simulation {
+                    &["No files were changed."]
+                } else {
+                    &["Close and reopen the game", "to finish updating."]
+                };
+                ringtone_text(&mut pixels, 42, y + 63, 428, tr(title), UPDATE_AMBER, true);
+                for (index, line) in description.iter().enumerate() {
+                    ringtone_text(
+                        &mut pixels,
+                        42,
+                        y + 100 + index * 31,
+                        428,
+                        tr(line),
+                        [247; 4],
+                        true,
+                    );
+                }
                 panel(&mut pixels, 48, y + 175, 416, 63, 12, LAVENDER);
                 panel(&mut pixels, 51, y + 178, 410, 57, 9, [72, 52, 109, 255]);
                 ringtone_text(
@@ -2315,142 +2555,67 @@ fn draw_import_tile(pixels: &mut [u8], x: usize, focused: bool) {
     label(pixels, middle, 367, tr("Add from URL"), 13);
 }
 
-fn draw_actions(base: Arc<Frame>, name: &str, adjust: bool, ringtone: bool) -> Arc<Frame> {
-    let mut pixels = base.rgba.clone();
-    panel(&mut pixels, 0, 809, 512, 215, 0, [29, 28, 37, 255]);
-    panel(&mut pixels, 20, 811, 472, 1, 0, [79, 74, 92, 255]);
-    label(&mut pixels, 256, 824, name, 28);
-    let edit = if ringtone {
-        "Adjust clip"
-    } else {
-        "Adjust crop"
-    };
-    for (index, title) in ["Apply", edit].into_iter().enumerate() {
-        let y = 861 + 70 * index;
-        let focused = (index == 1) == adjust;
-        let outline = if focused {
-            [224, 202, 255, 255]
-        } else {
-            [79, 75, 92, 255]
-        };
-        let background = if focused {
-            [70, 53, 94, 255]
-        } else {
-            [43, 41, 53, 255]
-        };
-        panel(&mut pixels, 22, y, 468, 62, 12, outline);
-        panel(&mut pixels, 24, y + 2, 464, 58, 10, background);
-        panel(&mut pixels, 37, y + 10, 42, 42, 21, [28, 26, 37, 255]);
-        if index == 1 && ringtone {
-            for (offset, height) in [(0, 9), (5, 17), (10, 23), (15, 15), (20, 8)] {
-                panel(
-                    &mut pixels,
-                    48 + offset,
-                    y + 31 - height / 2,
-                    2,
-                    height,
-                    1,
-                    LAVENDER,
-                );
-            }
-        } else {
-            original_wallpaper_icon(&mut pixels, y, index);
-        }
-        let text = tr(title);
-        label(&mut pixels, 93 + text.chars().count() * 8, y + 17, text, 22);
-    }
-    finish_frame(pixels)
-}
-
-fn original_wallpaper_icon(pixels: &mut [u8], y: usize, index: usize) {
-    if index == 0 {
-        for x in 48..69 {
-            let center = if x < 55 {
-                y + 31 + (x - 48)
-            } else {
-                y + 38 - (x - 55)
-            };
-            panel(pixels, x, center, 1, 3, 0, LAVENDER);
-        }
-    } else {
-        // A crop glyph made of two overlapping right angles.
-        panel(pixels, 48, y + 19, 3, 20, 0, LAVENDER);
-        panel(pixels, 48, y + 36, 19, 3, 0, LAVENDER);
-        panel(pixels, 52, y + 23, 15, 3, 0, LAVENDER);
-        panel(pixels, 64, y + 23, 3, 20, 0, LAVENDER);
-    }
+fn crop_icon(pixels: &mut [u8], y: usize) {
+    panel(pixels, 48, y + 19, 3, 20, 0, LAVENDER);
+    panel(pixels, 48, y + 36, 19, 3, 0, LAVENDER);
+    panel(pixels, 52, y + 23, 15, 3, 0, LAVENDER);
+    panel(pixels, 64, y + 23, 3, 20, 0, LAVENDER);
 }
 
 fn draw_wallpaper_actions(
     base: Arc<Frame>,
     item: Option<&Wallpaper>,
-    action: WallpaperAction,
+    action: ContextAction,
     error: Option<&str>,
 ) -> Arc<Frame> {
-    let mut pixels = base.rgba.clone();
-    if let WallpaperAction::Delete(focus) = action {
-        dim_wallpaper_background(&mut pixels);
-        panel(&mut pixels, 16, 385, 480, 236, 15, [52, 47, 69, 255]);
-        ringtone_text(
-            &mut pixels,
-            30,
-            407,
-            452,
-            tr("Delete wallpaper?"),
-            [247; 4],
-            true,
-        );
-        ringtone_text(
-            &mut pixels,
-            30,
-            450,
-            452,
-            tr("The file will be permanently removed."),
-            [211, 201, 224, 255],
-            true,
-        );
-        action_buttons(&mut pixels, 530, ["Cancel", "Delete"], focus);
-        panel(&mut pixels, 265, 533, 222, 61, 10, [118, 52, 72, 255]);
-        label(&mut pixels, 376, 549, tr("Delete"), 13);
-        return finish_frame(pixels);
+    let pixels = base.rgba.clone();
+    if let ContextAction::Delete(focus) = action {
+        return draw_delete_confirmation(pixels, "Delete wallpaper?", focus);
     }
-    use WallpaperMenuIcon::*;
-    let (rows, selected, title, dim) = if let WallpaperAction::Manage(selected) = action {
-        let favorite = if item.is_some_and(wallpaper::is_favorite) {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        (
-            [(favorite, Favorite), ("Delete", Delete), ("Back", Back)],
-            selected,
-            tr("More options"),
-            true,
-        )
-    } else {
-        (
-            [
-                ("Apply", Apply),
-                ("Adjust crop", Crop),
-                ("More options", More),
-            ],
-            match action {
-                WallpaperAction::Apply => 0,
-                WallpaperAction::Crop => 1,
-                _ => 2,
-            },
-            item.map_or("", |item| item.name.as_str()),
-            false,
-        )
+    let ContextAction::Menu(selected) = action else {
+        return finish_frame(pixels);
     };
-    draw_wallpaper_menu(pixels, error.map(tr).unwrap_or(title), rows, selected, dim)
+    let favorite = if item.is_some_and(wallpaper::is_favorite) {
+        "Remove from favorites"
+    } else {
+        "Add to favorites"
+    };
+    let title = item.map_or("", |item| item.name.as_str());
+    draw_context_menu(
+        pixels,
+        error.map(tr).unwrap_or(title),
+        &[
+            ("Adjust crop", ContextIcon::Crop),
+            (favorite, ContextIcon::Favorite),
+            ("Delete", ContextIcon::Delete),
+        ],
+        selected,
+    )
+}
+
+fn draw_delete_confirmation(mut pixels: Vec<u8>, title: &str, focus: bool) -> Arc<Frame> {
+    dim_wallpaper_background(&mut pixels);
+    panel(&mut pixels, 16, 385, 480, 236, 15, [52, 47, 69, 255]);
+    ringtone_text(&mut pixels, 30, 407, 452, tr(title), [247; 4], true);
+    ringtone_text(
+        &mut pixels,
+        30,
+        450,
+        452,
+        tr("The file will be permanently removed."),
+        [211, 201, 224, 255],
+        true,
+    );
+    action_buttons(&mut pixels, 530, ["Cancel", "Delete"], focus);
+    panel(&mut pixels, 265, 533, 222, 61, 10, [118, 52, 72, 255]);
+    label(&mut pixels, 376, 549, tr("Delete"), 13);
+    finish_frame(pixels)
 }
 
 #[derive(Clone, Copy)]
-enum WallpaperMenuIcon {
-    Apply,
+enum ContextIcon {
     Crop,
-    More,
+    Clip,
     Favorite,
     Delete,
     Back,
@@ -2466,20 +2631,19 @@ fn dim_wallpaper_background(pixels: &mut [u8]) {
     }
 }
 
-fn draw_wallpaper_menu(
+fn draw_context_menu(
     mut pixels: Vec<u8>,
     title: &str,
-    rows: [(&str, WallpaperMenuIcon); 3],
+    rows: &[(&str, ContextIcon)],
     selected: usize,
-    dim: bool,
 ) -> Arc<Frame> {
-    if dim {
-        dim_wallpaper_background(&mut pixels);
-    }
-    panel(&mut pixels, 0, 743, 512, 281, 12, [29, 28, 37, 255]);
-    ringtone_text(&mut pixels, 25, 755, 462, title, [247; 4], true);
-    for (index, (text, icon)) in rows.into_iter().enumerate() {
-        let y = 798 + index * 71;
+    dim_wallpaper_background(&mut pixels);
+    let height = 68 + rows.len() * 71;
+    let top = 1024 - height;
+    panel(&mut pixels, 0, top, 512, height, 12, [29, 28, 37, 255]);
+    ringtone_text(&mut pixels, 25, top + 12, 462, title, [247; 4], true);
+    for (index, &(text, icon)) in rows.iter().enumerate() {
+        let y = top + 55 + index * 71;
         let focused = index == selected;
         let outline = if focused { LAVENDER } else { [79, 75, 92, 255] };
         let fill = if focused {
@@ -2490,11 +2654,22 @@ fn draw_wallpaper_menu(
         panel(&mut pixels, 22, y, 468, 62, 12, outline);
         panel(&mut pixels, 24, y + 2, 464, 58, 10, fill);
         panel(&mut pixels, 37, y + 10, 42, 42, 21, [28, 26, 37, 255]);
-        use WallpaperMenuIcon::*;
+        use ContextIcon::*;
         match icon {
-            Apply => original_wallpaper_icon(&mut pixels, y, 0),
-            Crop => original_wallpaper_icon(&mut pixels, y, 1),
-            More => menu_icon(&mut pixels, 46, y + 19, 0, LAVENDER),
+            Crop => crop_icon(&mut pixels, y),
+            Clip => {
+                for (offset, height) in [(0, 9), (5, 17), (10, 23), (15, 15), (20, 8)] {
+                    panel(
+                        &mut pixels,
+                        48 + offset,
+                        y + 31 - height / 2,
+                        2,
+                        height,
+                        1,
+                        LAVENDER,
+                    );
+                }
+            }
             Favorite => menu_icon(&mut pixels, 46, y + 19, 1, LAVENDER),
             Delete => menu_icon(&mut pixels, 46, y + 19, 2, [245, 122, 147, 255]),
             Back => menu_icon(&mut pixels, 46, y + 19, 3, LAVENDER),
@@ -2618,7 +2793,13 @@ fn draw_prompt(base: Arc<Frame>, prompt: &Prompt) -> Arc<Frame> {
     panel(&mut pixels, 19, 300, 474, 374, 22, [39, 35, 48, 255]);
     label(&mut pixels, 256, 323, tr("Import from URL"), 27);
     label(&mut pixels, 256, 368, tr("Paste a direct HTTPS link"), 28);
-    label(&mut pixels, 256, 398, tr("to a PNG, JPEG or GIF."), 28);
+    label(
+        &mut pixels,
+        256,
+        398,
+        tr("to a PNG, JPEG, GIF or WebP."),
+        28,
+    );
     let field_color = if prompt.focus == 0 {
         LAVENDER
     } else {
@@ -2685,10 +2866,11 @@ fn draw_card(
     item: &Wallpaper,
     focused: bool,
     applied: bool,
-    frame: Option<(&[u8], ImageQuality)>,
+    quality: ImageQuality,
+    frame: Option<&[u8]>,
 ) {
     let thumbnail = item.thumbnail();
-    if let Some((source, quality)) = frame {
+    if let Some(source) = frame {
         let [width, height] = quality.gif_size().map(usize::from);
         photo(pixels, source, width, height, x);
     } else if let Some(thumbnail) = &thumbnail {
@@ -2735,7 +2917,7 @@ fn draw_card(
     let favorite = include_bytes!(concat!(env!("OUT_DIR"), "/favorite-indicator.rgba"));
     let active = include_bytes!(concat!(env!("OUT_DIR"), "/active-indicator.rgba"));
     let badges = [
-        (item.is_gif()).then_some(ANIMATION_WARNING),
+        item.has_large_animation(quality).then_some(RED_WARNING),
         (thumbnail.is_some_and(|thumb| thumb.warning) && item.crop.is_none())
             .then_some(CROP_WARNING),
         wallpaper::is_favorite(item).then_some(favorite),
@@ -2941,6 +3123,7 @@ unsafe extern "system" {
 
 const GALLERY_LB: u16 = 0x0100;
 const GALLERY_RB: u16 = 0x0200;
+const CONTEXT_BUTTON: u16 = 0x4000; // XINPUT_GAMEPAD_X
 
 fn directions() -> u16 {
     let mut process = 0;
@@ -2955,6 +3138,7 @@ fn directions() -> u16 {
         (0x25, 4),
         (0x27, 8),
         (b'Q' as i32, GALLERY_LB),
+        (b'B' as i32, CONTEXT_BUTTON),
         (0x09, GALLERY_RB),
     ] {
         if unsafe { GetAsyncKeyState(key) } < 0 {
@@ -2964,7 +3148,7 @@ fn directions() -> u16 {
     for index in 0..4 {
         let mut state = ControllerState::default();
         if unsafe { XInputGetState(index, &mut state) } == 0 {
-            buttons |= state.buttons & (15 | GALLERY_LB | GALLERY_RB);
+            buttons |= state.buttons & (15 | GALLERY_LB | GALLERY_RB | CONTEXT_BUTTON);
             if state.left_y > 16000 {
                 buttons |= 1;
             }
@@ -3188,10 +3372,18 @@ fn poll_navigation() {
 
         let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let update = update::status();
-        if update != display.update {
+        let install = match update::install_status() {
+            update::Install::Downloading(percent) => {
+                update::Install::Downloading(percent / 10 * 10)
+            }
+            state => state,
+        };
+        if update != display.update || install != display.install {
             display.update = update;
+            display.install = install;
             if display.screen == Screen::Settings(SETTINGS_UPDATE)
                 && !matches!(display.update, UpdateStatus::Available(_))
+                && !display.install.in_progress()
             {
                 display.screen = Screen::Settings(SETTINGS_LANGUAGE);
             }
@@ -3226,9 +3418,6 @@ fn poll_navigation() {
             display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
             display.refreshing = false;
             if display.screen == current && found() {
-                if current == Screen::Home {
-                    display.updated_notice = update::take_updated_notice();
-                }
                 let (files, active) = wallpaper::gallery(display.gallery_filter);
                 let screen = if let Screen::Gallery { selected, scroll } = current {
                     let selected = gallery_index(&files, selected_key.as_deref(), selected);
@@ -3318,31 +3507,7 @@ fn poll_navigation() {
         }
         tab_was_down = false;
         if let Some(action) = display.actions {
-            let step = |index: usize| match pressed {
-                1 => index.saturating_sub(1),
-                2 => (index + 1).min(2),
-                _ => index,
-            };
-            let next = match action {
-                WallpaperAction::Apply | WallpaperAction::Crop | WallpaperAction::More => {
-                    let actions = [
-                        WallpaperAction::Apply,
-                        WallpaperAction::Crop,
-                        WallpaperAction::More,
-                    ];
-                    let index = actions
-                        .iter()
-                        .position(|&entry| entry == action)
-                        .unwrap_or(0);
-                    actions[step(index)]
-                }
-                WallpaperAction::Manage(index) => WallpaperAction::Manage(step(index)),
-                WallpaperAction::Delete(focus) => WallpaperAction::Delete(match pressed {
-                    4 => false,
-                    8 => true,
-                    _ => focus,
-                }),
-            };
+            let next = action.navigate(pressed, 3);
             if next != action {
                 display.wallpaper_error = None;
                 display.actions = Some(next);
@@ -3432,7 +3597,17 @@ fn poll_navigation() {
             show(&mut display, screen, &files, active.as_deref());
         }
         if let Some(ringtones) = &mut display.ringtones {
-            if ringtones.update(pressed, buttons) {
+            let changed = ringtones.update(pressed, buttons);
+            let open_options = edges & CONTEXT_BUTTON != 0
+                && (1..=ringtones.files.len()).contains(&ringtones.selected)
+                && ringtones.trim.is_none()
+                && ringtones.pending.is_none()
+                && ringtones.actions.is_none();
+            if open_options {
+                ringtones.actions = Some(ContextAction::Menu(0));
+                ringtones.status = None;
+            }
+            if changed || open_options {
                 display.frame = Some(draw_ringtones(ringtones));
             }
             continue;
@@ -3460,11 +3635,15 @@ fn poll_navigation() {
             }
             let next = match pressed {
                 1 => row.saturating_sub(1),
-                2 => (row + 1).min(if matches!(display.update, UpdateStatus::Available(_)) {
-                    SETTINGS_UPDATE
-                } else {
-                    SETTINGS_LANGUAGE
-                }),
+                2 => (row + 1).min(
+                    if matches!(display.update, UpdateStatus::Available(_))
+                        || display.install.in_progress()
+                    {
+                        SETTINGS_UPDATE
+                    } else {
+                        SETTINGS_LANGUAGE
+                    },
+                ),
                 _ => row,
             };
             let mut changed = next != row;
@@ -3574,6 +3753,13 @@ fn poll_navigation() {
             }
             continue;
         }
+        if edges & CONTEXT_BUTTON != 0 && !display.refreshing && files.get(index).is_some() {
+            display.wallpaper_error = None;
+            display.actions = Some(ContextAction::Menu(0));
+            let screen = display.screen;
+            show(&mut display, screen, &files, active.as_deref());
+            continue;
+        }
         if pressed == 1 && index < 2 {
             display.gallery_header = Some(3);
             let screen = display.screen;
@@ -3594,6 +3780,7 @@ fn poll_navigation() {
             prepare_gallery_media(&mut display, &files);
             continue;
         }
+        display.wallpaper_error = None;
         show(
             &mut display,
             Screen::Gallery {
@@ -3705,10 +3892,7 @@ fn load_gallery_media(job: GalleryMedia) {
                 frames,
                 quality,
                 interval,
-                origin: [
-                    (20 + selected % 2 * 238) as u32,
-                    (VIEW_TOP + selected / 2 * ROW_PITCH - scroll) as u32,
-                ],
+                origin: gallery_card_origin(selected, scroll),
                 started: now,
                 next: now,
                 card: None,
@@ -3731,14 +3915,20 @@ mod tests {
         };
         let gallery = render(&display, screen, &[], None);
         let menu = draw_gallery_menu(gallery.clone(), 0);
-        let settings = draw_settings(SETTINGS_PREVIEW, None, None, &UpdateStatus::Current);
+        let settings = draw_settings(
+            SETTINGS_PREVIEW,
+            None,
+            None,
+            &UpdateStatus::Current,
+            update::Install::Idle,
+        );
         let color = |frame: &Frame, x, y| {
             let offset = (y * WIDTH + x) * 4;
             <[u8; 4]>::try_from(&frame.rgba[offset..offset + 4]).unwrap()
         };
         assert_eq!(color(&gallery, 450, 21), LAVENDER);
         let wallpaper_menu =
-            draw_wallpaper_actions(gallery.clone(), None, WallpaperAction::Manage(0), None);
+            draw_wallpaper_actions(gallery.clone(), None, ContextAction::Menu(0), None);
         assert_eq!(color(&gallery, 80, 128), LAVENDER);
         assert_eq!(color(&gallery, 235, 128), [61, 57, 73, 255]);
         assert_eq!(color(&menu, 45, 799), LAVENDER);
@@ -3782,11 +3972,11 @@ mod tests {
 
     #[test]
     fn tab_inputs_wrap_without_affecting_directional_navigation() {
-        use wallpaper::Filter::{All, Favorites, Gifs};
+        use wallpaper::Filter::{All, Animated, Favorites};
         assert!(gallery_tab_for_input(All, GALLERY_RB | 2) == Some(Favorites));
-        assert!(gallery_tab_for_input(Favorites, GALLERY_RB) == Some(Gifs));
-        assert!(gallery_tab_for_input(Gifs, GALLERY_RB) == Some(All));
-        assert!(gallery_tab_for_input(All, GALLERY_LB) == Some(Gifs));
+        assert!(gallery_tab_for_input(Favorites, GALLERY_RB) == Some(Animated));
+        assert!(gallery_tab_for_input(Animated, GALLERY_RB) == Some(All));
+        assert!(gallery_tab_for_input(All, GALLERY_LB) == Some(Animated));
         assert!(gallery_tab_for_input(All, 8).is_none());
         assert!(gallery_tab_for_input(All, GALLERY_LB | GALLERY_RB).is_none());
     }

@@ -64,7 +64,7 @@ pub enum Status {
 
 static CHECK: Mutex<(Status, Option<Instant>)> = Mutex::new((Status::Checking, None));
 static DLL_PATH: OnceLock<PathBuf> = OnceLock::new();
-static INSTALL: Mutex<Install> = Mutex::new(Install::Idle);
+static INSTALL: Mutex<(Install, Option<String>)> = Mutex::new((Install::Idle, None));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Install {
@@ -72,6 +72,12 @@ pub enum Install {
     Downloading(u8),
     Ready,
     Failed,
+}
+
+impl Install {
+    pub fn in_progress(self) -> bool {
+        matches!(self, Self::Downloading(_) | Self::Ready)
+    }
 }
 
 pub fn set_dll_path(path: PathBuf) {
@@ -153,25 +159,30 @@ pub fn notes(tag: String) -> mpsc::Receiver<Option<String>> {
 }
 
 pub fn install_status() -> Install {
-    *INSTALL.lock().unwrap_or_else(|e| e.into_inner())
+    INSTALL.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+pub fn install_target() -> Option<String> {
+    let install = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    install.1.clone().filter(|_| install.0.in_progress())
 }
 
 fn publish_install(status: Install) {
-    *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    INSTALL.lock().unwrap_or_else(|e| e.into_inner()).0 = status;
 }
 
 pub fn start_install(tag: String) {
-    if !matches!((version(&tag), version(env!("BSVI_INSTALLED_VERSION"))), (Some(new), Some(old)) if new > old)
-    {
-        publish_install(Install::Failed);
-        return;
-    }
     {
         let mut state = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*state, Install::Downloading(_) | Install::Ready) {
+        if state.0.in_progress() {
             return;
         }
-        *state = Install::Downloading(0);
+        if !matches!((version(&tag), version(env!("BSVI_INSTALLED_VERSION"))), (Some(new), Some(old)) if new > old)
+        {
+            *state = (Install::Failed, None);
+            return;
+        }
+        *state = (Install::Downloading(0), Some(tag.clone()));
     }
     if std::thread::Builder::new()
         .name("BSVI update installer".into())
@@ -225,7 +236,7 @@ fn run_installer(tag: &str) -> std::io::Result<()> {
 
 pub fn status() -> Status {
     if cfg!(feature = "simulate-update") {
-        return Status::Available("v0.3.2".into());
+        return Status::Available("v0.4.1".into());
     }
     CHECK.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
 }

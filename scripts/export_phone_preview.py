@@ -1,13 +1,13 @@
 from pathlib import Path
+import math
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 512, 1024
 BG, WHITE, LAVENDER = "#191a20", "#f7f7f8", "#ceadff"
 fonts = Path("C:/Windows/Fonts")
-icon = Image.open(sys.argv[1]).convert("RGBA")
-out = Path(sys.argv[2])
-version = sys.argv[3].removesuffix("-dev")
+out = Path(sys.argv[1])
+version = sys.argv[2].removesuffix("-dev")
 
 def label(draw, xy, value, size, color=WHITE, bold=False, anchor=None):
     font = ImageFont.truetype(str(fonts / ("segoeuib.ttf" if bold else "segoeui.ttf")), size)
@@ -26,28 +26,46 @@ def screen(title, centered=False):
 def save(canvas,name):
     (out / (name + ".rgba")).write_bytes(canvas.tobytes())
 
+def home_icon(draw, x, y, entry, color):
+    if entry == "home":
+        draw.rounded_rectangle((x-14, y-11, x+14, y+11), 3, outline=color, width=2)
+        draw.ellipse((x+4, y-6, x+8, y-2), fill=color)
+        draw.line([(x-11, y+7), (x-4, y), (x+1, y+4), (x+6, y+1), (x+11, y+7)], fill=color, width=2)
+    elif entry == "home-ringtones":
+        draw.arc((x-9, y-12, x+9, y+7), 180, 360, fill=color, width=3)
+        draw.line([(x-9, y-2), (x-9, y+5), (x-12, y+8), (x+12, y+8), (x+9, y+5), (x+9, y-2)], fill=color, width=3)
+        draw.arc((x-4, y+7, x+4, y+14), 0, 180, fill=color, width=2)
+    else:
+        points = []
+        for index in range(32):
+            angle = math.tau * index / 32
+            radius = 13 if index % 4 in (1, 2) else 10
+            points.append((x + radius * math.cos(angle), y + radius * math.sin(angle)))
+        draw.line(points + points[:1], fill=color, width=2, joint="curve")
+        draw.ellipse((x-4, y-4, x+4, y+4), outline=color, width=2)
+
 for pt in (False, True):
     suffix = "-pt" if pt else ""
     custom = "Pap\u00e9is de parede" if pt else "Custom wallpapers"
     settings = "Configura\u00e7\u00f5es" if pt else "Settings"
     ringtones = "Toques" if pt else "Ringtones"
-    canvas,d = screen("BSVI")
-    d.rectangle((0,82,W,197),fill="#2b2a36")
-    canvas.alpha_composite(icon.resize((82,82),Image.Resampling.LANCZOS),(28,98))
-    label(d,(128,118),"BetterSettings",28,bold=True,anchor="lm")
-    label(d,(128,159),f"v{version}",23,LAVENDER,anchor="lm")
+    canvas,d = screen("BetterSettings")
+    d.line((23,91,489,91), fill="#413a4a", width=2)
+    label(d,(25,123),"Personaliza\u00e7\u00e3o" if pt else "Personalization",22,"#bdb9c8",anchor="lm")
+    label(d,(25,359),"Aplicativo" if pt else "App",22,"#bdb9c8",anchor="lm")
+    label(d,(256,975),f"v{version}",19,"#bdb9c8",anchor="mm")
     header = canvas
-    home_entries = [(222, custom, "home"), (309, ringtones, "home-ringtones"),
-                    (396, settings, "home-settings")]
-    for _, _, selected in home_entries:
+    home_entries = [(150, "home"), (241, "home-ringtones"), (386, "home-settings")]
+    for _, selected in home_entries:
         canvas = header.copy()
         d = ImageDraw.Draw(canvas)
-        for top, text, entry in home_entries:
+        for top, entry in home_entries:
             focused = selected == entry
-            d.rounded_rectangle((19,top,493,top+70),14,fill="#332b43" if focused else "#23242d",
-                                outline=WHITE if focused else "#383944",width=3 if focused else 2)
-            label(d,(37,top+35),text,29,WHITE,bold=True,anchor="lm")
-            d.line([(456,top+23),(467,top+35),(456,top+47)],fill=LAVENDER,width=4)
+            ink = "#c79df7" if focused else "#beb5ce"
+            d.rounded_rectangle((23,top,488,top+82),12,fill="#332b43" if focused else "#23242d",
+                                outline=ink if focused else "#3c3848",width=2 if focused else 1)
+            home_icon(d,55,top+41,entry,ink)
+            d.line([(460,top+33),(468,top+41),(460,top+49)],fill=ink,width=2)
         save(canvas,selected+suffix)
 
     canvas,d = screen(settings, centered=True)

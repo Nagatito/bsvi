@@ -8,16 +8,16 @@ BetterSettings VI adds a native phone app for managing wallpapers, ringtone
 files, and a small set of phone settings. It is a standalone mod and does not
 require VISE.
 
-**Current version: v0.3.1** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.4.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
 
 ## Features
 
 ![Wallpapers with GIF and HTTPS import support, ringtone previews and trimming, separate settings for Jason and Lucia, and EN and PT-BR support](assets/readme/features.png)
 
-- Use PNG and JPEG wallpapers or animated GIFs. Import files from the mod
+- Use PNG, JPEG, GIF, and WebP wallpapers, with animation support for GIF and WebP. Import files from the mod
   folder or directly from an HTTPS image link.
 - Browse collections larger than 32 wallpapers with on-demand thumbnails. Filter
-  by favorites or GIFs and manage the folder from the gallery header.
+  by favorites or animated wallpapers and manage the folder from the gallery header.
 - Crop wallpapers in-game, adjust blur from 0% to 100%, or pick a random
   wallpaper from all images or only favorites each time the phone opens.
 - Save wallpaper settings and ringtone choices separately for Jason and Lucia.
@@ -55,47 +55,56 @@ On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
 
 When an update is available, open **Settings** to read the release notes and
 start the download. In-app installation requires a standalone DLL in the release
-and applies after you close the game. On a successful restart, BSVI removes
-its update backups and shows the installed version once when you open the app.
+and applies after you close the game. Once the download is ready, **Settings**
+on the home screen reminds you to restart the game, even if you close the app.
+After a successful restart, BSVI removes its update backups and confirms the
+update under **Settings** the first time you open the app.
+
+The home screen groups **Wallpapers** and **Ringtones** under **Personalization**
+and shows the active items below their names. The installed version is in the footer.
 
 ## Add wallpapers
 
-Copy PNG, JPEG or GIF images into `mods/BSVI/Wallpapers`. Select the three-dot
+Copy PNG, JPEG, GIF or WebP images into `mods/BSVI/Wallpapers`. Select the three-dot
 button in the gallery header for **Open folder** and **Reload files**. The
-**All**, **Favorites**, and **GIFs** tabs use **LB/RB** on a controller or
-**Q/Tab** on a keyboard. To favorite an image, select it and open **More options**.
+**All**, **Favorites**, and **Live** tabs use **LB/RB** on a controller or
+**Q/Tab** on a keyboard. Apply the selected wallpaper with **A** on a controller
+or the usual confirm key. Press **X** on a controller or **B** on a keyboard for
+**Adjust crop**, **Add to favorites** or **Remove from favorites**, and **Delete**.
 Use the **+** tile to import an image from a direct HTTPS URL. The image is
 saved in the wallpaper folder.
 
-GIFs loop while the phone home screen is active,
-pause inside apps, and preview in the wallpaper gallery while focused. A red
-triangle marks animated wallpapers and a yellow triangle marks images that
-need cropping. The crop editor uses the first frame.
+Animated wallpapers loop while the phone home screen is active,
+pause inside apps, and preview in the wallpaper gallery while focused. A yellow
+triangle marks images that need cropping. The crop editor uses the first frame. Under **Random**, choose **Live only** to
+shuffle just animated wallpapers.
 Under **Settings → Wallpapers**, use **Animation FPS** to select **10**, **15**,
 **20**, or **25 FPS**, or **Disabled** to show only the first frame. **15 FPS**
 is the default. The selected rate caps updates to the phone wallpaper and
-gallery preview while keeping the GIF's playback timing.
+gallery preview while keeping the source animation's timing.
 
 **Image quality** sets the texture resolution. **Standard** uses 256 × 512 for
 still wallpapers and 128 × 256 for animated frames. **High** uses 512 × 1024 and
 256 × 512, respectively. The FPS and quality settings are saved per character.
 
-GIFs support up to 240 source frames, 4,194,304 canvas pixels, and 32 MiB per
-file. Playback samples up to 48 frames and uses a bounded texture cache. If
-this cache fills, the wallpaper falls back to its first frame until the game is
-restarted.
+Animated GIF and WebP files support up to 240 source frames, 4,194,304 canvas
+pixels, and 32 MiB per file. Playback samples up to 48 frames. The 64 MiB texture cache
+reclaims frames from previously used wallpapers, crops, blur levels and quality settings.
+A red triangle marks wallpapers whose decoded frames and retained texture
+pixels can together exceed 32 MiB at the selected image quality.
 
 BSVI scales and crops supported images to fit the
 phone screen. Non-vertical images are marked with a warning because cropping
-may remove more of the image. Select a wallpaper to open the action bar, then
-choose **Apply** or **Adjust crop**. Changes apply to the protagonist currently
-selected in-game.
+may remove more of the image. Changes apply to the protagonist currently selected
+in-game.
 
 ## Add and select ringtones
 
 Copy MP3 or WAV files into `mods/BSVI/Ringtones`, then open **Ringtones** in
-BSVI. Select a file to show **Apply** and **Adjust clip**. Applying a custom
-ringtone also plays a short preview. The clip editor lets you choose and
+BSVI. Apply the selected ringtone and hear a preview with **A** on a controller
+or the usual confirm key. Press **X** on a controller or **B** on a keyboard for
+**Adjust clip** or **Delete**. Deleting a custom ringtone removes its file and restores
+the original ringtone for any protagonist who was using it. The clip editor lets you choose and
 preview a section up to 19.68 seconds long. The selected file and clip are
 saved separately for each protagonist. Adjust **Settings → Ringtones → Preview
 volume** to change previews in both the list and clip editor. Incoming calls
@@ -103,8 +112,7 @@ follow the game's volume.
 
 To hear the custom ringtone in normal gameplay, select **Dreamy** (shown as
 **Onírico** in Brazilian Portuguese) in the game's native ringtone settings.
-Choose **Original ringtone** in BSVI to restore the game's sound. BSVI does not
-modify or convert the audio files in the folder.
+Choose **Original ringtone** in BSVI to restore the game's sound.
 
 ## Settings and saved data
 
@@ -128,7 +136,7 @@ ringtone choices are stored per protagonist where applicable.
 - **The app or shortcut is missing:** confirm `BetterSettings.dll` is in the
   active loader's `mods` folder and that only one BSVI DLL is enabled.
 - **Custom files are not listed:** check that the files are in the exact
-  `mods/BSVI/Wallpapers` or `mods/BSVI/Ringtones` folder and use PNG/JPEG/GIF for
+  `mods/BSVI/Wallpapers` or `mods/BSVI/Ringtones` folder and use PNG/JPEG/GIF/WebP for
   wallpapers or MP3/WAV for ringtones. Reopen the relevant gallery to refresh.
 - **The game build or loader differs:** check the tested versions in
   [Port compatibility](#port-compatibility). VISE is not required.
@@ -152,7 +160,7 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.3.1/`.
+The script builds the DLL and stages it under `builds/v0.4.0/`.
 
 ## How it works
 

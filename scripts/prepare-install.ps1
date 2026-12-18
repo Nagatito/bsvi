@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $workspace = Split-Path -Parent $PSScriptRoot
-$source = Join-Path $workspace "builds\v0.3.1\BetterSettings.dll"
+$source = Join-Path $workspace "builds\v0.4.0\BetterSettings.dll"
 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
     throw "Build not found. Run scripts\build.ps1 first."
 }
@@ -27,7 +27,7 @@ if (Test-Path -LiteralPath $manifestPath) {
 $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 Copy-Item -LiteralPath $source -Destination $destination
 try {
-    @{ version = "0.3.1"; file = "BetterSettings.dll"; sha256 = $hash } |
+    @{ version = "0.4.0"; file = "BetterSettings.dll"; sha256 = $hash } |
         ConvertTo-Json | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 }
 catch {

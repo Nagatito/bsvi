@@ -65,11 +65,15 @@ unsafe extern "system" {
 
 /// Renders a single line of text with Windows font fallback and ellipsis.
 pub fn mask(text: &str, width: usize, centered: bool) -> Option<Vec<u8>> {
-    rasterize(text, width, centered, 24, 28)
+    rasterize(text, width, centered, 24, 28, 400)
 }
 
 pub fn mask_sized(text: &str, width: usize, centered: bool, size: usize) -> Option<Vec<u8>> {
-    rasterize(text, width, centered, size, size + 16)
+    rasterize(text, width, centered, size, size + 16, 400)
+}
+
+pub fn mask_sized_bold(text: &str, width: usize, size: usize) -> Option<Vec<u8>> {
+    rasterize(text, width, false, size, size + 16, 700)
 }
 
 fn rasterize(
@@ -78,8 +82,9 @@ fn rasterize(
     centered: bool,
     size: usize,
     height: usize,
+    weight: i32,
 ) -> Option<Vec<u8>> {
-    if width == 0 || width > 512 {
+    if text.is_empty() || width == 0 || width > 512 {
         return None;
     }
     let info = BitmapInfoHeader {
@@ -109,7 +114,7 @@ fn rasterize(
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,

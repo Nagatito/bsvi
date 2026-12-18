@@ -2,20 +2,22 @@ use super::observer::cell;
 use super::{hooks::HookSpec, pe_scan};
 use crate::wallpaper::{self, ImageQuality};
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const KEY: u64 = 0x4253_5649_5048_4F4E;
 
 fn details(key: u64) -> Option<(u32, u16, u16)> {
     match key {
         KEY if READY.load(Ordering::Acquire) => Some((HASH, 512, 512)),
-        _ if (GIF_KEY..GIF_KEY + GIF_SLOTS as u64).contains(&key) => GIF_TEXTURES
+        _ if (GIF_KEY..GIF_KEY + u64::from(GIF_KEY_SPACE)).contains(&key) => GIF_TEXTURES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get((key - GIF_KEY) as usize)
-            .filter(|frame| frame.ready.load(Ordering::Acquire))
+            .iter()
+            .find(|frame| frame.key == key)
             .map(|frame| {
-                let [width, height] = frame.variant.3.gif_size();
+                let [width, height] = frame.variant.2.gif_size();
                 (GIF_HASH + (key - GIF_KEY) as u32, width, height)
             }),
         _ if is_bsvi_wallpaper(key) => {
@@ -202,85 +204,344 @@ unsafe extern "system" fn label(
 
 pub unsafe fn register(image: usize) -> Result<u64, &'static str> {
     unsafe { register_texture(image, KEY, HASH, [512, 512], PIXELS, &READY, &ATTEMPTED) }
+        .map(|_| KEY)
 }
 
 pub fn is_bsvi_wallpaper(key: u64) -> bool {
-    (GIF_KEY..GIF_KEY + GIF_SLOTS as u64).contains(&key)
+    (GIF_KEY..GIF_KEY + u64::from(GIF_KEY_SPACE)).contains(&key)
         || (WALLPAPER_KEY..WALLPAPER_KEY + u64::from(WALLPAPER_HASH_SPACE)).contains(&key)
 }
 
 const GIF_KEY: u64 = 0x4253_5649_4749_0000;
-const GIF_HASH: u32 = 0x4253_9000;
+const GIF_HASH: u32 = 0x5400_0000;
+const GIF_KEY_SPACE: u32 = 0x0100_0000;
 const GIF_SLOTS: usize = 128;
-// A full 48-frame high-quality GIF needs 24 MiB of texture pixels.
-const GIF_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
-struct GifTexture {
-    variant: (usize, usize, u8, ImageQuality),
-    pixels: Box<[u8]>,
-    attempted: AtomicBool,
-    ready: AtomicBool,
-}
-static GIF_TEXTURES: std::sync::Mutex<Vec<std::sync::Arc<GifTexture>>> =
-    std::sync::Mutex::new(Vec::new());
+// A full 48-frame high-quality animation needs 24 MiB of texture pixels.
+const GIF_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+const RETIRE_AFTER: Duration = Duration::from_millis(250);
+pub const TEXTURES_BUSY: &str = "animation textures still in use";
 
+#[derive(Clone, Copy)]
+struct NativeTexture {
+    slot: u32,
+    dictionary: usize,
+}
+
+type AnimationVariant = (usize, u8, ImageQuality);
+
+struct GifTexture {
+    key: u64,
+    frame: usize,
+    variant: AnimationVariant,
+    pixels: Box<[u8]>,
+    native: NativeTexture,
+    last_used: Instant,
+}
+
+static GIF_TEXTURES: Mutex<Vec<GifTexture>> = Mutex::new(Vec::new());
+static NEXT_GIF_KEY: AtomicUsize = AtomicUsize::new(0);
+
+/// Call while holding the game's UI lock, as for the still wallpaper.
 pub unsafe fn register_gif_frame(
     image: usize,
     wallpaper: &crate::wallpaper::Wallpaper,
     index: usize,
     blur: u8,
     quality: ImageQuality,
+    previous: u64,
 ) -> Result<u64, &'static str> {
+    let now = Instant::now();
+    let variant = (wallpaper.id, blur, quality);
+    {
+        let mut textures = GIF_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(texture) = textures.iter_mut().find(|texture| texture.key == previous) {
+            texture.last_used = now;
+        }
+        if let Some(texture) = textures
+            .iter_mut()
+            .find(|texture| texture.variant == variant && texture.frame == index)
+        {
+            texture.last_used = now;
+            return Ok(texture.key);
+        }
+    }
+
     let dimensions = quality.gif_size();
     let [width, height] = dimensions.map(usize::from);
-    let variant = (wallpaper.id, index, blur, quality);
-    let (slot, texture) = {
-        let mut frames = GIF_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((slot, frame)) = frames
-            .iter()
-            .enumerate()
-            .find(|(_, frame)| frame.variant == variant)
-        {
-            (slot, frame.clone())
-        } else {
-            let bytes_in_use = frames.iter().map(|frame| frame.pixels.len()).sum::<usize>();
-            if frames.len() >= GIF_SLOTS || bytes_in_use + width * height * 4 > GIF_TEXTURE_BYTES {
-                return Err("GIF texture budget reached");
+    reserve_animation_texture(
+        &GIF_TEXTURES,
+        variant,
+        previous,
+        width * height * 4,
+        now,
+        |key, native| {
+            if !supports_texture_removal(image) {
+                return Err("animation texture removal unavailable for this game build");
             }
-            let animation = wallpaper
-                .animation(quality)
-                .ok_or("GIF animation unavailable")?;
-            let pixels = &animation.get(index).ok_or("missing GIF frame")?.0;
-            let texture = std::sync::Arc::new(GifTexture {
-                variant,
-                pixels: if blur == 0 {
-                    pixels.clone()
-                } else {
-                    crate::wallpaper::blur_image(
-                        pixels,
-                        width,
-                        height,
-                        (usize::from(blur) * (width / 128) * 6).div_ceil(100),
-                    )
-                },
-                attempted: AtomicBool::new(false),
-                ready: AtomicBool::new(false),
-            });
-            let slot = frames.len();
-            frames.push(texture.clone());
-            (slot, texture)
-        }
+            Ok(unsafe { retire_texture(image, key, native) })
+        },
+    )?;
+    let animation = wallpaper
+        .animation(quality)
+        .ok_or("animation unavailable")?;
+    let pixels = &animation.get(index).ok_or("missing animation frame")?.0;
+    let pixels = if blur == 0 {
+        pixels.clone()
+    } else {
+        wallpaper::blur_image(
+            pixels,
+            width,
+            height,
+            (usize::from(blur) * (width / 128) * 6).div_ceil(100),
+        )
     };
-    unsafe {
+    let id = NEXT_GIF_KEY.fetch_add(1, Ordering::Relaxed);
+    let id = u32::try_from(id)
+        .ok()
+        .filter(|id| *id < GIF_KEY_SPACE)
+        .ok_or("animation texture identifiers exhausted")?;
+    let key = GIF_KEY + u64::from(id);
+    let native = unsafe {
         register_texture(
             image,
-            GIF_KEY + slot as u64,
-            GIF_HASH + slot as u32,
+            key,
+            GIF_HASH + id,
             dimensions,
-            &texture.pixels,
-            &texture.ready,
-            &texture.attempted,
-        )
+            &pixels,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )?
     }
+    .ok_or("animation texture was not registered")?;
+
+    GIF_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(GifTexture {
+            key,
+            frame: index,
+            variant,
+            pixels,
+            native,
+            last_used: now,
+        });
+    Ok(key)
+}
+
+fn animation_texture_fits(count: usize, bytes: usize, additional: usize) -> bool {
+    count < GIF_SLOTS && bytes + additional <= GIF_TEXTURE_BYTES
+}
+
+fn reserve_animation_texture(
+    cache: &Mutex<Vec<GifTexture>>,
+    variant: AnimationVariant,
+    previous: u64,
+    additional: usize,
+    now: Instant,
+    mut retire: impl FnMut(u64, NativeTexture) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let (mut count, mut bytes, mut candidates) = {
+        let textures = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let count = textures.len();
+        let bytes = textures.iter().map(|texture| texture.pixels.len()).sum();
+        if animation_texture_fits(count, bytes, additional) {
+            return Ok(());
+        }
+        let candidates = textures
+            .iter()
+            .filter(|texture| {
+                texture.variant != variant
+                    && texture.key != previous
+                    && now.duration_since(texture.last_used) >= RETIRE_AFTER
+            })
+            .map(|texture| {
+                (
+                    texture.last_used,
+                    texture.key,
+                    texture.native,
+                    texture.pixels.len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        (count, bytes, candidates)
+    };
+    candidates.sort_unstable_by_key(|candidate| candidate.0);
+    for (_, key, native, size) in candidates {
+        if retire(key, native)? {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|texture| texture.key != key);
+            count -= 1;
+            bytes -= size;
+            if animation_texture_fits(count, bytes, additional) {
+                return Ok(());
+            }
+        }
+    }
+    Err(TEXTURES_BUSY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_quality_animations_reclaim_inactive_textures_across_switches() {
+        let cache = Mutex::new(Vec::new());
+        let start = Instant::now();
+        let bytes_per_frame = 256 * 512 * 4;
+        let mut previous = 0;
+        let mut retired = 0;
+        for wallpaper in 0..3 {
+            let variant = (wallpaper, 0, ImageQuality::High);
+            let now = start + Duration::from_secs(wallpaper as u64);
+            for frame in 0..48 {
+                reserve_animation_texture(
+                    &cache,
+                    variant,
+                    previous,
+                    bytes_per_frame,
+                    now,
+                    |key, _| {
+                        assert_ne!(key, previous);
+                        retired += 1;
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+                let key = GIF_KEY + (wallpaper * 48 + frame) as u64;
+                cache.lock().unwrap().push(GifTexture {
+                    key,
+                    frame,
+                    variant,
+                    pixels: vec![0; bytes_per_frame].into_boxed_slice(),
+                    native: NativeTexture {
+                        slot: 0,
+                        dictionary: 0,
+                    },
+                    last_used: now,
+                });
+                previous = key;
+            }
+        }
+        let textures = cache.lock().unwrap();
+        assert_eq!(
+            textures
+                .iter()
+                .filter(|texture| texture.variant.0 == 2)
+                .count(),
+            48
+        );
+        assert_eq!(retired, 144 - GIF_TEXTURE_BYTES / bytes_per_frame);
+        assert_eq!(textures.len() * bytes_per_frame, GIF_TEXTURE_BYTES);
+    }
+}
+
+const PICTURE_STORE: usize = 0x0AB4_2E88;
+const PICTURE_STORE_VTABLE: usize = 0x061C_F7C0;
+const STORE_SLOT: usize = 0x0003_B530;
+const STREAMING_ID: usize = 0x04D9_EDB0;
+const STREAMING_REFERENCES: usize = 0x0503_F4F0;
+const STREAMING_BUSY: usize = 0x04E5_1F40;
+const STREAMING_REMOVE: usize = 0x0259_68D0;
+const STORE_REMOVE: usize = 0x0222_6DA0;
+const PICTURE_EXISTS: usize = 0x01D5_A310;
+
+fn supports_texture_removal(image: usize) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        [
+            (STORE_SLOT, [0x81, 0xe2, 0xff, 0xff, 0x3f, 0x00, 0x41, 0xb8]),
+            (
+                STREAMING_ID,
+                [0x41, 0x81, 0xe0, 0xff, 0xff, 0x3f, 0x00, 0x41],
+            ),
+            (
+                STREAMING_REFERENCES,
+                [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec],
+            ),
+            (
+                STREAMING_BUSY,
+                [0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8],
+            ),
+            (
+                STREAMING_REMOVE,
+                [0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8],
+            ),
+            (
+                STORE_REMOVE,
+                [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x89],
+            ),
+        ]
+        .into_iter()
+        .all(|(rva, expected)| {
+            let mut bytes = [0; 8];
+            pe_scan::read_memory(image + rva, &mut bytes) && bytes == expected
+        })
+    })
+}
+
+/// Matches the game's picture retirement sequence. The caller holds the UI lock.
+unsafe fn retire_texture(image: usize, key: u64, texture: NativeTexture) -> bool {
+    let store = image + PICTURE_STORE;
+    let vtable = image + PICTURE_STORE_VTABLE;
+    if cell(store as u64) != Some(vtable as u64)
+        || cell((vtable + 0xe8) as u64) != Some((image + STORE_REMOVE) as u64)
+    {
+        return false;
+    }
+    let mut module = [0; 4];
+    if !pe_scan::read_memory(store + 8, &mut module) {
+        return false;
+    }
+    let module = u32::from_le_bytes(module);
+    let NativeTexture { slot, dictionary } = texture;
+    unsafe {
+        let exists = at!(
+            image,
+            PICTURE_EXISTS,
+            unsafe extern "system" fn(usize, u64) -> bool
+        );
+        if !exists(store, key) {
+            return false;
+        }
+        let slot_entry = at!(
+            image,
+            STORE_SLOT,
+            unsafe extern "system" fn(usize, u32) -> *mut usize
+        )(store, slot);
+        if cell(slot_entry as u64) != Some(dictionary as u64) {
+            return false;
+        }
+        let references = at!(
+            image,
+            STREAMING_REFERENCES,
+            unsafe extern "system" fn(u32, u32) -> i32
+        );
+        if references(module, slot) > 1 {
+            return false;
+        }
+        let mut streaming = 0;
+        at!(
+            image,
+            STREAMING_ID,
+            unsafe extern "system" fn(u32, *mut u32, u32)
+        )(module, &mut streaming, slot);
+        if at!(
+            image,
+            STREAMING_BUSY,
+            unsafe extern "system" fn(u32) -> bool
+        )(streaming)
+        {
+            return false;
+        }
+        drop_dictionary(dictionary as Ptr);
+        at!(image, STREAMING_REMOVE, unsafe extern "system" fn(u32))(streaming);
+        slot_entry.write(0);
+        at!(image, STORE_REMOVE, unsafe extern "system" fn(usize, u32))(store, slot);
+    }
+    true
 }
 
 const BLUR_VARIANTS: usize = wallpaper::BLUR_LEVELS + 1;
@@ -331,7 +592,7 @@ pub unsafe fn register_wallpaper(
             .entry(wallpaper.id)
             .or_insert_with(|| wallpaper.clone());
     }
-    result
+    result.map(|_| key)
 }
 
 unsafe fn register_texture(
@@ -342,21 +603,21 @@ unsafe fn register_texture(
     pixels: &[u8],
     ready: &AtomicBool,
     attempted: &AtomicBool,
-) -> Result<u64, &'static str> {
+) -> Result<Option<NativeTexture>, &'static str> {
     if ready.load(Ordering::Acquire) {
-        return Ok(key);
+        return Ok(None);
     }
-    let store = image + 0x0AB4_2E88;
-    if cell(store as u64) != Some((image + 0x061C_F7C0) as u64) {
+    let store = image + PICTURE_STORE;
+    if cell(store as u64) != Some((image + PICTURE_STORE_VTABLE) as u64) {
         return Err("picture store unavailable");
     }
     if attempted.swap(true, Ordering::AcqRel) {
         return Err("picture registration already attempted");
     }
-    unsafe {
+    let native = unsafe {
         let exists = at!(
             image,
-            0x01D5_A310,
+            PICTURE_EXISTS,
             unsafe extern "system" fn(usize, u64) -> bool
         );
         if exists(store, key) {
@@ -427,9 +688,13 @@ unsafe fn register_texture(
             drop_dictionary(dictionary);
             return Err("picture store rejected dictionary");
         }
-    }
+        NativeTexture {
+            slot,
+            dictionary: dictionary as usize,
+        }
+    };
     ready.store(true, Ordering::Release);
-    Ok(key)
+    Ok(Some(native))
 }
 
 unsafe fn drop_dictionary(dictionary: Ptr) {

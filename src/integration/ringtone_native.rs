@@ -46,6 +46,7 @@ static TONES: Mutex<[Option<Tone>; 2]> = Mutex::new([None, None]);
 static CLIPS: std::sync::LazyLock<Mutex<[Clips; 2]>> =
     std::sync::LazyLock::new(|| Mutex::new(std::array::from_fn(|_| HashMap::new())));
 static REVISION: AtomicUsize = AtomicUsize::new(0);
+static RINGTONE_CHANGES: Mutex<()> = Mutex::new(());
 static WORKER: OnceLock<SyncSender<Selection>> = OnceLock::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionError {
@@ -188,19 +189,20 @@ pub fn catalog() -> std::io::Result<Vec<String>> {
         .filter_map(std::io::Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            !name.eq_ignore_ascii_case("test.wav")
-                && Path::new(name)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        extension.eq_ignore_ascii_case("wav")
-                            || extension.eq_ignore_ascii_case("mp3")
-                    })
-        })
+        .filter(|name| is_custom_ringtone(name))
         .collect();
     files.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
     Ok(files)
+}
+
+fn is_custom_ringtone(name: &str) -> bool {
+    !name.eq_ignore_ascii_case("test.wav")
+        && Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("mp3")
+            })
 }
 
 fn audio_path(name: &str) -> Result<PathBuf, String> {
@@ -408,6 +410,7 @@ fn restore_choices() {
         .find_map(|name| files.iter().find(|file| file.eq_ignore_ascii_case(name)))
         .or_else(|| files.first());
     let mut restored: [Option<Tone>; 2] = [None, None];
+    let mut restored_clips: [Clips; 2] = std::array::from_fn(|_| Clips::new());
     for person in [Protagonist::Jason, Protagonist::Lucia] {
         let data = preference(person).map(|path| fs::read_to_string(path));
         let mut clips = Clips::new();
@@ -425,7 +428,7 @@ fn restore_choices() {
                     };
                     if let (Ok(start_ms), Ok(end_ms)) = (start.parse(), end.parse()) {
                         let clip = Clip { start_ms, end_ms };
-                        if clip.valid() {
+                        if clip.valid() && files.iter().any(|file| file == name) {
                             clips.insert(name.to_owned(), clip);
                         }
                     }
@@ -439,7 +442,7 @@ fn restore_choices() {
             _ => None,
         };
         let clip = name.and_then(|name| clips.get(name).copied());
-        CLIPS.lock().unwrap_or_else(|error| error.into_inner())[person.index()] = clips;
+        restored_clips[person.index()] = clips;
         if let Some(name) = name {
             let result = restored
                 .iter()
@@ -464,6 +467,21 @@ fn restore_choices() {
             }
         }
     }
+    let _change = RINGTONE_CHANGES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for tone in &mut restored {
+        if tone
+            .as_ref()
+            .is_some_and(|tone| audio_path(&tone.name).is_err())
+        {
+            *tone = None;
+        }
+    }
+    for clips in &mut restored_clips {
+        clips.retain(|name, _| audio_path(name).is_ok());
+    }
+    *CLIPS.lock().unwrap_or_else(|error| error.into_inner()) = restored_clips;
     *TONES.lock().unwrap_or_else(|error| error.into_inner()) = restored;
     REVISION.fetch_add(1, Ordering::Release);
 }
@@ -485,20 +503,18 @@ fn save_selection(
     } else {
         None
     };
-    let path = preference(person).ok_or(SelectionError::SaveFailed)?;
-    let mut value = name.map_or_else(|| "original".to_owned(), |name| format!("file={name}"));
+    let _change = RINGTONE_CHANGES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if name.is_some_and(|name| audio_path(name).is_err()) {
+        return Err(SelectionError::InvalidFile);
+    }
     let mut all = CLIPS.lock().unwrap_or_else(|error| error.into_inner());
     let mut clips = all[person.index()].clone();
     if let (Some(name), Some(clip)) = (name, requested) {
         clips.insert(name.to_owned(), clip);
     }
-    let mut ordered: Vec<_> = clips.iter().collect();
-    ordered.sort_unstable_by_key(|(name, _)| *name);
-    for (name, clip) in ordered {
-        use std::fmt::Write;
-        let _ = write!(value, "\nclip={},{},{}", clip.start_ms, clip.end_ms, name);
-    }
-    wallpaper::write_preference(&path, &value).map_err(|error| {
+    write_selection(person, name, &clips).map_err(|error| {
         log_event(&format!(
             "BSVI ringtone: could not save selection ({error})"
         ));
@@ -512,6 +528,59 @@ fn save_selection(
         person.name()
     ));
     Ok(clip)
+}
+
+pub fn delete(name: &str) -> Result<(), String> {
+    if !is_custom_ringtone(name) {
+        return Err("invalid ringtone file".into());
+    }
+    let _change = RINGTONE_CHANGES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    fs::remove_file(audio_path(name)?).map_err(|error| error.to_string())?;
+
+    for person in [Protagonist::Jason, Protagonist::Lucia] {
+        let index = person.index();
+        let mut all = CLIPS.lock().unwrap_or_else(|error| error.into_inner());
+        let mut tones = TONES.lock().unwrap_or_else(|error| error.into_inner());
+        let active = tones[index]
+            .as_ref()
+            .is_some_and(|tone| tone.name.eq_ignore_ascii_case(name));
+        if active {
+            tones[index] = None;
+        }
+        let clips = &mut all[index];
+        let count = clips.len();
+        clips.retain(|file, _| !file.eq_ignore_ascii_case(name));
+        if !active && clips.len() == count {
+            continue;
+        }
+        let current = tones[index].as_ref().map(|tone| tone.name.clone());
+        let clips = clips.clone();
+        drop(tones);
+        drop(all);
+        if let Err(error) = write_selection(person, current.as_deref(), &clips) {
+            log_event(&format!(
+                "BSVI ringtone: could not update {} after deletion ({error})",
+                person.name()
+            ));
+        }
+    }
+    REVISION.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+fn write_selection(person: Protagonist, name: Option<&str>, clips: &Clips) -> std::io::Result<()> {
+    let path = preference(person)
+        .ok_or_else(|| std::io::Error::other("ringtone preferences unavailable"))?;
+    let mut value = name.map_or_else(|| "original".to_owned(), |name| format!("file={name}"));
+    let mut ordered: Vec<_> = clips.iter().collect();
+    ordered.sort_unstable_by_key(|(name, _)| *name);
+    for (name, clip) in ordered {
+        use std::fmt::Write;
+        let _ = write!(value, "\nclip={},{},{}", clip.start_ms, clip.end_ms, name);
+    }
+    wallpaper::write_preference(&path, &value)
 }
 
 fn slot_has_import(image: usize, lookup: usize, expected: &[u8]) -> bool {

@@ -2,7 +2,8 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
     [switch]$SimulateUpdate,
-    [switch]$TestReleaseUpgrade
+    [switch]$TestReleaseUpgrade,
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,14 +43,16 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
 
     $source = Join-Path $workspace "target\x86_64-pc-windows-msvc\$Configuration\better_settings_vi.dll"
-    $destinationDirectory = Join-Path $workspace "builds\v0.3.1"
+    $destinationDirectory = Join-Path $workspace "builds\v0.4.0"
     if ($SimulateUpdate) { $destinationDirectory += "-update-test" }
-    if ($TestReleaseUpgrade) { $destinationDirectory = Join-Path $workspace "builds\v0.1.1-to-v0.3.1-test" }
+    if ($TestReleaseUpgrade) { $destinationDirectory = Join-Path $workspace "builds\v0.1.1-to-v0.4.0-test" }
+    if ($OutputDirectory) { $destinationDirectory = $OutputDirectory }
     New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
     $destination = Join-Path $destinationDirectory "BetterSettings.dll"
     Copy-Item -LiteralPath $source -Destination $destination -Force
     Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $destinationDirectory "LICENSE.txt") -Force
     Copy-Item -LiteralPath "licenses/PandaMart-GPL-3.0.txt" -Destination $destinationDirectory -Force
+    Copy-Item -LiteralPath "licenses/WebP-dependencies-MIT.txt" -Destination $destinationDirectory -Force
     Copy-Item -LiteralPath "vendor/opus-pure/LICENSE" -Destination (Join-Path $destinationDirectory "opus-pure-LICENSE.txt") -Force
     Copy-Item -LiteralPath "vendor/opus-pure/ATTRIBUTION.md" -Destination (Join-Path $destinationDirectory "opus-pure-ATTRIBUTION.md") -Force
     Get-FileHash -LiteralPath $destination -Algorithm SHA256

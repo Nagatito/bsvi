@@ -73,6 +73,7 @@ impl Settings {
                 "rotation=on" => settings.rotation = Rotation::All,
                 "rotation=off" => settings.rotation = Rotation::Off,
                 "rotation=favorites" => settings.rotation = Rotation::Favorites,
+                "rotation=animated" => settings.rotation = Rotation::Animated,
                 "animate_gifs=on" => settings.animation_fps = AnimationFps::Fps15,
                 "animate_gifs=off" => settings.animation_fps = AnimationFps::Off,
                 "quality=standard" => settings.quality = ImageQuality::Standard,
@@ -174,15 +175,26 @@ pub enum Rotation {
     Off,
     All,
     Favorites,
+    Animated,
 }
 impl Rotation {
-    pub const OPTIONS: [Self; 3] = [Self::Off, Self::All, Self::Favorites];
+    pub const OPTIONS: [Self; 4] = [Self::Off, Self::All, Self::Favorites, Self::Animated];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Disabled",
             Self::All => "All wallpapers",
             Self::Favorites => "Favorites only",
+            Self::Animated => "Live only",
+        }
+    }
+
+    fn includes(self, item: &Wallpaper, favorites: &[String]) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Favorites => favorites.contains(&item.preference),
+            Self::Animated => item.is_animated(),
         }
     }
 }
@@ -278,6 +290,7 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
                     Rotation::Off => "off",
                     Rotation::All => "on",
                     Rotation::Favorites => "favorites",
+                    Rotation::Animated => "animated",
                 },
                 if next.animation_fps == AnimationFps::Off {
                     "off"
@@ -292,7 +305,10 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
             ),
         )?;
     }
-    if next.rotation == Rotation::Off {
+    if state.rotated[person.index()]
+        .as_ref()
+        .is_some_and(|item| !next.rotation.includes(item, &state.favorites))
+    {
         state.rotated[person.index()] = None;
     }
     if previous.rotation != next.rotation || previous.enabled != next.enabled {
@@ -343,6 +359,7 @@ pub struct Wallpaper {
     pub(crate) preference: String,
     stamp: Option<(u64, SystemTime)>,
     source: PathBuf,
+    animation_frames: u32,
     pub crop: Option<Crop>,
 }
 
@@ -359,17 +376,17 @@ pub enum Filter {
     #[default]
     All,
     Favorites,
-    Gifs,
+    Animated,
 }
 
 impl Filter {
-    pub const OPTIONS: [Self; 3] = [Self::All, Self::Favorites, Self::Gifs];
+    pub const OPTIONS: [Self; 3] = [Self::All, Self::Favorites, Self::Animated];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Favorites => "Favorites",
-            Self::Gifs => "GIFs",
+            Self::Animated => "Live",
         }
     }
 
@@ -377,7 +394,7 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Favorites => favorites.contains(&file.preference),
-            Self::Gifs => file.is_gif(),
+            Self::Animated => file.is_animated(),
         }
     }
 
@@ -387,7 +404,7 @@ impl Filter {
             .as_deref()
         {
             Some("favorites") => Self::Favorites,
-            Some("gifs") => Self::Gifs,
+            Some("gifs" | "animated") => Self::Animated,
             _ => Self::All,
         }
     }
@@ -396,7 +413,7 @@ impl Filter {
         let value = match self {
             Self::All => "all",
             Self::Favorites => "favorites",
-            Self::Gifs => "gifs",
+            Self::Animated => "animated",
         };
         if let Some(path) = preference_path("gallery-filter.txt")
             && let Err(error) = write_preference(&path, value)
@@ -685,7 +702,7 @@ fn catalog(directory: &Path, old: &[Arc<Wallpaper>]) -> std::io::Result<Vec<Arc<
             let path = entry.path();
             matches!(
                 path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif"
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
             )
             .then_some(path)
         })
@@ -780,9 +797,7 @@ pub fn rotate_on_open() {
         let mut choices: Vec<_> = state
             .files
             .iter()
-            .filter(|item| {
-                settings.rotation == Rotation::All || state.favorites.contains(&item.preference)
-            })
+            .filter(|item| settings.rotation.includes(item, &state.favorites))
             .cloned()
             .collect();
         if choices.len() > 1
@@ -851,7 +866,7 @@ fn prepare_rotation(mut job: RotationJob) {
             return;
         }
         if state.files.iter().any(|file| file.id == item.id)
-            && (now.rotation == Rotation::All || state.favorites.contains(&item.preference))
+            && now.rotation.includes(&item, &state.favorites)
         {
             state.rotated[index] = Some(item);
             state.rotation_ready[index] = true;
@@ -1085,6 +1100,7 @@ impl Wallpaper {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
+            animation_frames: crate::import_image::animation_frame_count(&source),
             source,
             preference,
             stamp,
@@ -1093,8 +1109,14 @@ impl Wallpaper {
         }
     }
 
-    pub fn is_gif(&self) -> bool {
-        crate::import_image::is_gif(&self.source)
+    pub fn is_animated(&self) -> bool {
+        self.animation_frames > 1
+    }
+
+    pub fn has_large_animation(&self, quality: ImageQuality) -> bool {
+        let [width, height] = quality.gif_size().map(usize::from);
+        // Decoded frames and retained native texture pixels can coexist in memory.
+        self.animation_frames as usize * width * height * 4 * 2 > 32 * 1024 * 1024
     }
 
     pub fn textures(&self, quality: ImageQuality) -> &WallpaperTextures {
@@ -1107,7 +1129,7 @@ impl Wallpaper {
         self.textures(quality)
             .pixels
             .get_or_init(|| {
-                if self.is_gif() {
+                if crate::import_image::is_gif(&self.source) {
                     let (pixels, _) =
                         crate::import_image::gif_first_frame(&self.source, crop, quality)?;
                     Ok(crate::import_image::resize_gif_frame(
@@ -1133,17 +1155,20 @@ impl Wallpaper {
     }
 
     pub fn prepare_animation(&self, quality: ImageQuality) -> Option<Animation> {
-        if !self.is_gif() {
+        if !self.is_animated() {
             return None;
         }
         let key = self.animation_key(quality);
         if let Some(frames) = cached(&ANIMATION_CACHE, key) {
             return frames;
         }
-        let frames =
-            crate::import_image::gif_frames(&self.source, self.crop.unwrap_or_default(), quality)
-                .ok()
-                .and_then(|(frames, _)| (frames.len() > 1).then(|| Arc::from(frames)));
+        let frames = crate::import_image::animation_frames(
+            &self.source,
+            self.crop.unwrap_or_default(),
+            quality,
+        )
+        .ok()
+        .and_then(|frames| (frames.len() > 1).then(|| Arc::from(frames)));
         insert_cached(&ANIMATION_CACHE, key, frames.clone(), CACHED_ANIMATIONS);
         frames
     }
@@ -1283,6 +1308,22 @@ mod tests {
     }
 
     #[test]
+    fn live_rotation_and_memory_warning_use_playable_frames() {
+        let mut wallpaper = Wallpaper::new("still.webp".into(), "still.webp".into(), None, None);
+        let settings = Settings::parse("rotation=animated", Settings::DEFAULT);
+        assert_eq!(settings.rotation, Rotation::Animated);
+        assert!(!settings.rotation.includes(&wallpaper, &[]));
+
+        wallpaper.animation_frames = 32;
+        assert!(settings.rotation.includes(&wallpaper, &[]));
+        assert!(!wallpaper.has_large_animation(ImageQuality::High));
+
+        wallpaper.animation_frames = 33;
+        assert!(wallpaper.has_large_animation(ImageQuality::High));
+        assert!(!wallpaper.has_large_animation(ImageQuality::Standard));
+    }
+
+    #[test]
     fn large_gallery_indexes_all_files_and_opens_past_the_old_session_limit() {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1302,8 +1343,20 @@ mod tests {
         for index in 0..12 {
             std::fs::write(directory.join(format!("animated-{index:02}.gif")), gif).unwrap();
         }
+        for (name, bytes) in [
+            (
+                "still.webp",
+                include_bytes!("../tests/fixtures/still.webp").as_slice(),
+            ),
+            (
+                "animated.webp",
+                include_bytes!("../tests/fixtures/animated.webp").as_slice(),
+            ),
+        ] {
+            std::fs::write(directory.join(name), bytes).unwrap();
+        }
         let mut files = catalog(&directory, &[]).unwrap();
-        assert_eq!(files.len(), 232);
+        assert_eq!(files.len(), 234);
         assert!(
             files
                 .iter()
@@ -1322,12 +1375,12 @@ mod tests {
         assert_eq!(
             files
                 .iter()
-                .filter(|file| Filter::Gifs.matches(file, &favorites))
+                .filter(|file| Filter::Animated.matches(file, &favorites))
                 .count(),
-            12
+            13
         );
 
-        for item in files.iter().filter(|item| !item.is_gif()).take(72) {
+        for item in files.iter().filter(|item| !item.is_animated()).take(72) {
             item.prepare_thumbnail();
             assert_eq!(
                 item.thumbnail().unwrap().pixels.len(),
@@ -1348,7 +1401,10 @@ mod tests {
             512 * 1024 * 4
         );
         assert!(files[0].needs_thumbnail());
-        let animated = files.iter().find(|item| item.is_gif()).unwrap();
+        let animated = files
+            .iter()
+            .find(|item| item.source.ends_with("animated-00.gif"))
+            .unwrap();
         animated.prepare_thumbnail();
         assert!(animated.thumbnail().is_some());
         assert!(animated.animation(ImageQuality::Standard).is_none());
@@ -1363,6 +1419,28 @@ mod tests {
             &frames,
             &animated.animation(ImageQuality::Standard).unwrap()
         ));
+
+        let webp = files
+            .iter()
+            .find(|item| item.source.ends_with("animated.webp"))
+            .unwrap();
+        webp.prepare_thumbnail();
+        assert_eq!(&webp.thumbnail().unwrap().pixels[..4], &[255, 0, 0, 255]);
+        let frames = webp.prepare_animation(ImageQuality::High).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0.len(), 256 * 512 * 4);
+        assert_eq!(&frames[1].0[..4], &[0, 0, 255, 255]);
+        assert_eq!((frames[0].1, frames[1].1), (80, 120));
+        assert_eq!(crate::import_image::gif_frame_at(&frames, 200), 0);
+        let still = files
+            .iter()
+            .find(|item| item.source.ends_with("still.webp"))
+            .unwrap();
+        assert!(!still.is_animated());
+        assert_eq!(
+            &still.pixels_for(0, ImageQuality::High).unwrap()[..4],
+            &[255, 0, 0, 255]
+        );
 
         let selected = &files[0];
         std::fs::write(crop_path(&selected.source), "700 500 150").unwrap();

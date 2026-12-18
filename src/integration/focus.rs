@@ -478,7 +478,9 @@ fn set_wallpaper_frame(
                     return Err("native wallpaper binding is not ready");
                 }
                 if let Some(frame) = frame {
-                    super::picture::register_gif_frame(image, selection, frame, blur, quality)?
+                    super::picture::register_gif_frame(
+                        image, selection, frame, blur, quality, previous,
+                    )?
                 } else {
                     super::picture::register_wallpaper(image, selection, blur, quality)?
                 }
@@ -589,13 +591,16 @@ fn tick_gif() {
             playback.frame = frame;
             playback.started.get_or_insert(now);
         }
+        Err(super::picture::TEXTURES_BUSY) => {}
         Err(error) => {
             GIF_PLAYBACK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .stopped = true;
             let _ = set_wallpaper(state.home, state.slot, Some(item));
-            super::observer::log_event(&format!("BSVI: GIF playback paused ({error})"));
+            super::observer::log_event(&format!(
+                "BSVI: animated wallpaper playback paused ({error})"
+            ));
         }
     }
 }
@@ -638,6 +643,21 @@ unsafe extern "system" fn peek(context: usize) {
         handle_phone_event(record);
     }
     tick_gif();
+}
+
+fn close_app(home: u64, state: Session) {
+    {
+        let mut current = session();
+        current.open = false;
+        current.via_shortcut = false;
+    }
+    crate::frame::close();
+    if state.via_shortcut {
+        super::shortcut_probe::resumed();
+        super::observer::log_event("BSVI shortcut: returned to Settings");
+    } else if active_tile(home, state.slot).is_some() {
+        unsafe { show(home, OURS) }
+    }
 }
 
 fn handle_phone_event(record: u64) {
@@ -695,21 +715,12 @@ fn handle_phone_event(record: u64) {
             if crate::frame::back() {
                 return;
             }
-            {
-                let mut current = session();
-                current.open = false;
-                current.via_shortcut = false;
-            }
-            crate::frame::close();
-            if state.via_shortcut {
-                super::shortcut_probe::resumed();
-                super::observer::log_event("BSVI shortcut: returned to Settings");
-            } else if active_tile(home, state.slot).is_some() {
-                unsafe { show(home, OURS) }
-            }
+            close_app(home, state);
         } else if kind == SELECT && (id == LAUNCH || state.via_shortcut) {
             consume();
-            if let Some(setting) = crate::frame::settings_selected() {
+            if crate::frame::confirms_return_to_game() {
+                close_app(home, state);
+            } else if let Some(setting) = crate::frame::settings_selected() {
                 match wallpaper::change_setting(setting) {
                     Ok(()) => {
                         if let Err(error) = sync_wallpaper(home, state.slot) {

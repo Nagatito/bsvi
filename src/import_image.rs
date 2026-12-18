@@ -12,6 +12,9 @@ use windows::Win32::{
 };
 use windows::core::{Interface, PCWSTR, w};
 
+mod webp;
+pub use self::webp::{is_webp_bytes, validate_webp};
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -56,10 +59,17 @@ pub fn decode(path: &Path) -> Result<(Box<[u8]>, bool), String> {
     decode_crop(path, Crop::default(), ImageQuality::Standard.still_size())
 }
 pub fn decode_crop(path: &Path, crop: Crop, size: [u16; 2]) -> Result<(Box<[u8]>, bool), String> {
+    if webp::is_webp(path) {
+        return webp::first_frame(path, Some((crop, size)))
+            .map(|(image, warning)| (image.pixels, warning));
+    }
     let [width, height] = size.map(u32::from);
     load_image(path, Some(crop), (width, height)).map(|(image, warning)| (image.pixels, warning))
 }
 pub fn editor_image(path: &Path) -> Result<Image, String> {
+    if webp::is_webp(path) {
+        return webp::first_frame(path, None).map(|(image, _)| image);
+    }
     if is_gif(path) {
         let (mut frames, width, height, _) =
             compose_gif(path, None, ImageQuality::Standard, false)?;
@@ -85,8 +95,7 @@ pub fn thumbnail(path: &Path, crop: Crop) -> Result<(Box<[u8]>, bool), String> {
             warning,
         ));
     }
-    load_image(path, Some(crop), (width as u32, height as u32))
-        .map(|(image, warning)| (image.pixels, warning))
+    decode_crop(path, crop, [width as u16, height as u16])
 }
 
 fn load_image(path: &Path, crop: Option<Crop>, size: (u32, u32)) -> Result<(Image, bool), String> {
@@ -281,6 +290,58 @@ pub fn is_gif(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
+pub fn animation_frame_count(path: &Path) -> u32 {
+    let count = if webp::is_webp(path) {
+        webp::frame_count(path)
+    } else if is_gif(path) {
+        gif_frame_count(path).unwrap_or(0)
+    } else {
+        0
+    };
+    count.min(GIF_PLAYBACK_FRAMES)
+}
+
+fn gif_frame_count(path: &Path) -> windows::core::Result<u32> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let _apartment = Apartment;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(
+            PCWSTR(name.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let count = decoder.GetFrameCount()?;
+        let metadata = decoder.GetMetadataQueryReader()?;
+        let width = gif_value(&metadata, w!("/logscrdesc/Width")).unwrap_or(0);
+        let height = gif_value(&metadata, w!("/logscrdesc/Height")).unwrap_or(0);
+        Ok(if valid_gif(width, height, count) {
+            count
+        } else {
+            0
+        })
+    }
+}
+
+fn valid_gif(width: u32, height: u32, count: u32) -> bool {
+    (1..=4_194_304).contains(&(u64::from(width) * u64::from(height))) && (1..=240).contains(&count)
+}
+
+pub fn animation_frames(
+    path: &Path,
+    crop: Crop,
+    quality: ImageQuality,
+) -> Result<Vec<GifFrame>, String> {
+    if webp::is_webp(path) {
+        webp::animation_frames(path, crop, quality)
+    } else {
+        gif_frames(path, crop, quality).map(|(frames, _)| frames)
+    }
+}
+
 fn gif_value(reader: &IWICMetadataQueryReader, key: PCWSTR) -> Option<u32> {
     unsafe {
         let mut value = PROPVARIANT::default();
@@ -354,11 +415,7 @@ fn compose_gif(
             let width = gif_value(&meta, w!("/logscrdesc/Width")).ok_or_else(invalid)?;
             let height = gif_value(&meta, w!("/logscrdesc/Height")).ok_or_else(invalid)?;
             let count = decoder.GetFrameCount()?;
-            if width == 0
-                || height == 0
-                || u64::from(width) * u64::from(height) > 4_194_304
-                || !(1..=240).contains(&count)
-            {
+            if !valid_gif(width, height, count) {
                 return Err(invalid());
             }
             let ([x, y, w, h], output_width, output_height) = if let Some(crop) = crop {

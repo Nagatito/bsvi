@@ -13,7 +13,7 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
 }
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.version -notin @("0.0.25", "0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.3.1") -or $manifest.file -ne "BetterSettings.dll") {
+if ($manifest.version -notin @("0.0.25", "0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.4.0") -or $manifest.file -ne "BetterSettings.dll") {
     throw "Unexpected BSVI install record; refusing to remove files."
 }
 if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {

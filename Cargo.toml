@@ -1,6 +1,6 @@
 [package]
 name = "better-settings-vi"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 publish = false
 description = "BetterSettings for the GTA VI phone"
@@ -26,3 +26,4 @@ windows-sys = {version="0.61.2", features=["Win32_System_LibraryLoader","Win32_S
 tracing = "0.1"
 
 opus-pure = { path = "vendor/opus-pure" }
+image-webp = "0.2.4"

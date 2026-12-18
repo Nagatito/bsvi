@@ -247,8 +247,10 @@ fn save_image(directory: &std::path::Path, bytes: Vec<u8>, cancel: &AtomicBool) 
         "jpg"
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         "gif"
+    } else if crate::import_image::is_webp_bytes(&bytes) {
+        "webp"
     } else {
-        return Err("Link must point to a PNG, JPEG or GIF.");
+        return Err("Link must point to a PNG, JPEG, GIF or WebP.");
     };
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -269,6 +271,12 @@ fn save_image(directory: &std::path::Path, bytes: Vec<u8>, cancel: &AtomicBool) 
         if extension == "gif" {
             crate::import_image::gif_frames(&temp, Default::default(), Default::default())
                 .map_err(|_| "GIF exceeds the animation limits.")?;
+        } else if extension == "webp" {
+            crate::import_image::validate_webp(&temp).map_err(|error| match error.as_str() {
+                "WebP exceeds the animation limits." => "WebP exceeds the animation limits.",
+                "Image exceeds 40 megapixels." => "Image exceeds 40 megapixels.",
+                _ => "This image could not be read.",
+            })?;
         } else {
             crate::import_image::decode(&temp).map_err(|error| {
                 if error.contains("40 megapixel") {

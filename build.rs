@@ -21,7 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed={preview}");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new("python")
-        .args([preview, input])
+        .arg(preview)
         .arg(output)
         .arg(version)
         .status()
