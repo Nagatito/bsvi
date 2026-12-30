@@ -11,16 +11,12 @@ use std::{
 const PREVIEW: Duration = Duration::from_secs(3);
 static WORKER: OnceLock<Mutex<Option<Sender<Request>>>> = OnceLock::new();
 static PLAYING: AtomicBool = AtomicBool::new(false);
-const DEFAULT_VOLUME: u8 = 40;
-const VOLUME_FILE: &str = "ringtone-preview-volume.txt";
+const DEFAULT_VOLUME: u8 = crate::config::DEFAULT_PREVIEW_VOLUME;
 static VOLUME: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
 
 pub fn load_volume() {
-    let saved = crate::wallpaper::preference_path(VOLUME_FILE)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|value| value.trim().parse::<u8>().ok())
-        .filter(|&value| value <= 100);
-    VOLUME.store(saved.unwrap_or(DEFAULT_VOLUME), Ordering::Release);
+    let saved = crate::config::read(|cfg| cfg.ringtone_preview_volume).min(100);
+    VOLUME.store(saved, Ordering::Release);
 }
 
 pub fn volume() -> u8 {
@@ -28,10 +24,11 @@ pub fn volume() -> u8 {
 }
 
 pub fn set_volume(value: u8) -> std::io::Result<()> {
-    let path = crate::wallpaper::preference_path(VOLUME_FILE)
-        .ok_or_else(|| std::io::Error::other("preferences unavailable"))?;
-    crate::wallpaper::write_preference(&path, &value.to_string())?;
-    VOLUME.store(value, Ordering::Release);
+    let clamped = value.min(100);
+    crate::config::update(|cfg| {
+        cfg.ringtone_preview_volume = clamped;
+    })?;
+    VOLUME.store(clamped, Ordering::Release);
     Ok(())
 }
 

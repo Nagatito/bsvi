@@ -43,12 +43,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
 
     $source = Join-Path $workspace "target\x86_64-pc-windows-msvc\$Configuration\better_settings_vi.dll"
-    $destinationDirectory = Join-Path $workspace "builds\v0.4.0"
+    $destinationDirectory = Join-Path $workspace "builds\v0.5.0-vise"
     if ($SimulateUpdate) { $destinationDirectory += "-update-test" }
-    if ($TestReleaseUpgrade) { $destinationDirectory = Join-Path $workspace "builds\v0.1.1-to-v0.4.0-test" }
+    if ($TestReleaseUpgrade) { $destinationDirectory = Join-Path $workspace "builds\v0.1.1-to-v0.5.0-vise-test" }
     if ($OutputDirectory) { $destinationDirectory = $OutputDirectory }
     New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
-    $destination = Join-Path $destinationDirectory "BetterSettings.dll"
+    $destination = Join-Path $destinationDirectory "BetterSettings.asi"
     Copy-Item -LiteralPath $source -Destination $destination -Force
     Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $destinationDirectory "LICENSE.txt") -Force
     Copy-Item -LiteralPath "licenses/PandaMart-GPL-3.0.txt" -Destination $destinationDirectory -Force
@@ -56,7 +56,7 @@ try {
     Copy-Item -LiteralPath "vendor/opus-pure/LICENSE" -Destination (Join-Path $destinationDirectory "opus-pure-LICENSE.txt") -Force
     Copy-Item -LiteralPath "vendor/opus-pure/ATTRIBUTION.md" -Destination (Join-Path $destinationDirectory "opus-pure-ATTRIBUTION.md") -Force
     Get-FileHash -LiteralPath $destination -Algorithm SHA256
-    Write-Output "Build staged at $destination"
+    Write-Output "VISE plugin staged at $destination"
 }
 finally {
     Pop-Location

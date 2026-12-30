@@ -1,9 +1,9 @@
 [package]
 name = "better-settings-vi"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
-description = "BetterSettings for the GTA VI phone"
+description = "BetterSettings for the GTA VI phone (VISE .asi plugin)"
 license = "GPL-3.0-or-later"
 
 [lib]
@@ -11,6 +11,8 @@ name = "better_settings_vi"
 crate-type = ["cdylib"]
 
 [features]
+default = ["vise"]
+vise = []
 simulate-update = []
 update-from-011 = []
 

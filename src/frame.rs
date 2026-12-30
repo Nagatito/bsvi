@@ -17,6 +17,10 @@ use std::{
 static READY: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
+static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+static TEXT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOGGED_CATALOG_READY: AtomicBool = AtomicBool::new(false);
+static PUBLISHED_FRAME: Mutex<Option<(Arc<Frame>, Option<Arc<PreviewCard>>)>> = Mutex::new(None);
 static SHORTCUT_DISPLAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static COPIED: AtomicBool = AtomicBool::new(false);
 static WALLPAPER_DELETED: AtomicBool = AtomicBool::new(false);
@@ -46,7 +50,6 @@ struct Display {
     install: update::Install,
     update_panel: Option<UpdatePanel>,
     refreshing: bool,
-    blur_draft: Option<u8>,
     settings_focus: Option<usize>,
     wallpaper_error: Option<&'static str>,
     prompt: Option<Prompt>,
@@ -54,6 +57,7 @@ struct Display {
     actions: Option<ContextAction>,
     editor: Option<Editor>,
     ringtones: Option<Ringtones>,
+    game_folder_rev: usize,
 }
 static DISPLAY: Mutex<Display> = Mutex::new(Display {
     screen: Screen::Home,
@@ -69,7 +73,6 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display {
     install: update::Install::Idle,
     update_panel: None,
     refreshing: false,
-    blur_draft: None,
     settings_focus: None,
     wallpaper_error: None,
     prompt: None,
@@ -77,6 +80,7 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display {
     actions: None,
     editor: None,
     ringtones: None,
+    game_folder_rev: 0,
 });
 
 const UPDATE_LINES: usize = 6;
@@ -442,9 +446,17 @@ impl Ringtones {
     fn unavailable_preview(&mut self, name: Option<&str>, clip: Option<ringtone_native::Clip>) {
         if let Some(name) = name {
             ringtone_preview::play(name, clip, false);
-            self.status = Some("Preview only: ringtone service unavailable.");
+            self.status = Some(if ringtone_native::needs_game_folder() {
+                "Set game folder in Settings (audio.rpf)."
+            } else {
+                "Preview only: ringtone service unavailable."
+            });
         } else {
-            self.status = Some("Ringtone service unavailable.");
+            self.status = Some(if ringtone_native::needs_game_folder() {
+                "Set game folder in Settings (audio.rpf)."
+            } else {
+                "Ringtone service unavailable."
+            });
         }
     }
 
@@ -575,16 +587,16 @@ pub const PREVIEW_HEIGHT: u32 = CARD_HEIGHT as u32;
 pub const PREVIEW_PITCH: u32 = (PREVIEW_WIDTH * 4).div_ceil(256) * 256;
 
 impl GalleryPreview {
-    fn update(&mut self) {
+    fn update(&mut self) -> bool {
         let now = std::time::Instant::now();
         if now < self.next {
-            return;
+            return false;
         }
         self.next = crate::import_image::next_gif_tick(now, self.next, self.interval);
-        self.draw_current(now);
+        self.draw_current(now)
     }
 
-    fn draw_current(&mut self, now: std::time::Instant) {
+    fn draw_current(&mut self, now: std::time::Instant) -> bool {
         let index = crate::import_image::gif_frame_at(
             &self.frames,
             (now - self.started).as_millis() as u64,
@@ -597,7 +609,7 @@ impl GalleryPreview {
             self.quality,
         );
         if self.card.as_ref().is_some_and(|card| card.key == key) {
-            return;
+            return false;
         }
         let mut row_pixels = BACKGROUND.repeat(WIDTH * CARD_HEIGHT);
         draw_card(
@@ -621,7 +633,21 @@ impl GalleryPreview {
             origin: self.origin,
             rgba,
         }));
+        true
     }
+}
+
+fn publish_snapshot(display: &Display) {
+    TEXT_INPUT_ACTIVE.store(display.prompt.is_some(), Ordering::Release);
+    let snapshot = display.frame.clone().map(|frame| {
+        (
+            frame,
+            display.preview.as_ref().and_then(|p| p.card.clone()),
+        )
+    });
+    let has = snapshot.is_some();
+    *PUBLISHED_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    HAS_FRAME.store(has, Ordering::Release);
 }
 
 pub fn prepare() {
@@ -660,7 +686,6 @@ pub fn open() -> bool {
     display.preview_attempt = None;
     display.update_panel = None;
     display.screen = Screen::Home;
-    display.blur_draft = None;
     display.settings_focus = None;
     display.wallpaper_error = None;
     display.prompt = None;
@@ -668,6 +693,7 @@ pub fn open() -> bool {
     display.actions = None;
     display.editor = None;
     display.ringtones = None;
+    display.game_folder_rev = ringtone_native::status_revision();
     display.refreshing = true;
     let mut loading = home_pixels(&display, Screen::Home);
     label(
@@ -678,6 +704,9 @@ pub fn open() -> bool {
         30,
     );
     display.frame = Some(finish_frame(loading));
+    LOGGED_CATALOG_READY.store(false, Ordering::Release);
+    publish_snapshot(&display);
+    drop(display);
     wallpaper::request_refresh();
     COPIED.store(false, Ordering::Release);
     phonescreen::want(true);
@@ -688,9 +717,12 @@ pub fn open() -> bool {
 pub fn close() {
     if OPEN.swap(false, Ordering::AcqRel) {
         let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        display.frame = None;
         display.preview = None;
         display.prompt = None;
         display.ringtones = None;
+        publish_snapshot(&display);
+        drop(display);
         phonescreen::want(false);
         log_event(&format!(
             "BSVI closed; submitted={}; {}",
@@ -706,16 +738,17 @@ pub fn found() -> bool {
 pub fn has_surface() -> bool {
     found() || SHORTCUT_DISPLAY.load(Ordering::Acquire) != 0
 }
+pub fn has_frame() -> bool {
+    HAS_FRAME.load(Ordering::Acquire)
+}
+pub fn accepts_text_input() -> bool {
+    TEXT_INPUT_ACTIVE.load(Ordering::Acquire)
+}
 pub fn current() -> Option<(Arc<Frame>, Option<Arc<PreviewCard>>)> {
-    if !found() {
-        return crate::integration::shortcut_probe::presentation()
-            .map(|selected| (shortcut_frame(selected), None));
+    if !found() || !has_frame() {
+        return None;
     }
-    let display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    Some((
-        display.frame.clone()?,
-        display.preview.as_ref().and_then(|p| p.card.clone()),
-    ))
+    PUBLISHED_FRAME.try_lock().ok().and_then(|guard| guard.clone())
 }
 pub fn copied(_: u64) {
     COPIED.store(true, Ordering::Release);
@@ -749,7 +782,6 @@ pub fn settings_selected() -> Option<wallpaper::Setting> {
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     match display.screen {
         Screen::Settings(0) => Some(wallpaper::Setting::Wallpapers),
-        Screen::Settings(SETTINGS_BLUR) => display.blur_draft.map(wallpaper::Setting::Blur),
         Screen::Settings(row) => {
             let choice = display.settings_focus?;
             let setting = SettingsSelect::for_row(row)?.wallpaper_setting(choice)?;
@@ -766,7 +798,6 @@ pub fn refresh_screen() {
     }
     let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     let screen = display.screen;
-    display.blur_draft = None;
     let (files, active) = wallpaper::gallery(display.gallery_filter);
     show(&mut display, screen, &files, active.as_deref());
 }
@@ -897,6 +928,10 @@ pub fn confirm() {
                 } else {
                     display.settings_focus = Some(select.active(wallpaper::settings()));
                 }
+            }
+            Screen::Settings(SETTINGS_GAME_FOLDER) => {
+                ringtone_native::pick_game_folder_async();
+                display.game_folder_rev = ringtone_native::status_revision();
             }
             Screen::Settings(SETTINGS_UPDATE) => {
                 let tag = update::install_target().or_else(|| match &display.update {
@@ -1052,10 +1087,7 @@ pub fn back() -> bool {
                 display.ringtones = None;
                 Screen::HomeRingtones
             }
-            Screen::Settings(_) => {
-                display.blur_draft = None;
-                Screen::HomeSettings
-            }
+            Screen::Settings(_) => Screen::HomeSettings,
             Screen::Gallery { .. } => {
                 display.gallery_header = None;
                 display.gallery_menu = None;
@@ -1093,7 +1125,6 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
     } else if let Screen::Settings(row) = screen {
         draw_settings(
             row,
-            display.blur_draft,
             display.settings_focus,
             &display.update,
             display.install,
@@ -1131,6 +1162,7 @@ fn show(display: &mut Display, screen: Screen, files: &[Arc<Wallpaper>], active:
     } else {
         Some(frame)
     };
+    publish_snapshot(display);
 }
 
 const HOME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/home.rgba"));
@@ -1917,7 +1949,8 @@ const SETTINGS_BLUR: usize = 3;
 const SETTINGS_RANDOM: usize = 4;
 const SETTINGS_PREVIEW: usize = 5;
 const SETTINGS_LANGUAGE: usize = 6;
-const SETTINGS_UPDATE: usize = 7;
+const SETTINGS_GAME_FOLDER: usize = 7;
+const SETTINGS_UPDATE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSelect {
@@ -2179,7 +2212,6 @@ fn draw_preview_volume(pixels: &mut [u8], focused: bool, volume: u8) {
 
 fn draw_settings(
     selected: usize,
-    draft: Option<u8>,
     focus: Option<usize>,
     update: &UpdateStatus,
     install: update::Install,
@@ -2228,7 +2260,7 @@ fn draw_settings(
             continue;
         }
         if index == SETTINGS_BLUR {
-            let value = draft.unwrap_or(settings.blur);
+            let value = settings.blur;
             draw_settings_slider(&mut pixels, 309, top + 32, 109, value);
             ringtone_text(
                 &mut pixels,
@@ -2269,14 +2301,15 @@ fn draw_settings(
         ringtone_text(
             &mut pixels,
             24,
-            940,
+            978,
             464,
-            tr("Left/right adjusts. Confirm."),
+            tr("Left/right adjusts blur."),
             [189, 185, 200, 255],
             false,
         );
     }
     if selected != SETTINGS_LANGUAGE || !dropdown_open {
+        draw_game_folder_card(&mut pixels, selected == SETTINGS_GAME_FOLDER);
         let (text, detail, icon, icon_color) = match install {
             update::Install::Ready if cfg!(feature = "simulate-update") => {
                 ("Simulation complete", None, "i", UPDATE_AMBER)
@@ -2306,18 +2339,18 @@ fn draw_settings(
         panel(
             &mut pixels,
             19,
-            840,
+            898,
             474,
-            77,
+            68,
             13,
             if focused { [247; 4] } else { [61, 57, 73, 255] },
         );
         panel(
             &mut pixels,
             22,
-            843,
+            901,
             468,
-            71,
+            62,
             10,
             if focused {
                 [51, 43, 67, 255]
@@ -2328,21 +2361,94 @@ fn draw_settings(
         centered_row_text(
             &mut pixels,
             38,
-            if detail.is_some() { 866 } else { 878 },
+            if detail.is_some() { 921 } else { 932 },
             380,
             tr(text),
-            24,
+            23,
             [247; 4],
         );
-        centered_row_text(&mut pixels, 442, 878, 39, icon, 28, icon_color);
+        centered_row_text(&mut pixels, 442, 932, 39, icon, 26, icon_color);
         if let Some(detail) = detail {
-            centered_row_text(&mut pixels, 38, 891, 380, &detail, 20, LAVENDER);
+            centered_row_text(&mut pixels, 38, 945, 380, &detail, 19, LAVENDER);
         }
     }
     if let Some((menu, top, active, choice)) = expanded {
         draw_settings_select(&mut pixels, menu, top, active, Some(choice));
     }
     finish_frame(pixels)
+}
+
+fn draw_game_folder_card(pixels: &mut [u8], focused: bool) {
+    let (subtitle, subtitle_color, icon, icon_color): (String, [u8; 4], &str, [u8; 4]) =
+        match ringtone_native::service_status() {
+            ringtone_native::ServiceStatus::Armed(Some(folder)) => (
+                format!("{folder} · audio.rpf"),
+                [173, 225, 192, 255],
+                "✓",
+                [173, 225, 192, 255],
+            ),
+            ringtone_native::ServiceStatus::Armed(None) => (
+                tr("audio.rpf ready").to_owned(),
+                [173, 225, 192, 255],
+                "✓",
+                [173, 225, 192, 255],
+            ),
+            ringtone_native::ServiceStatus::Picking => (
+                tr("Selecting folder...").to_owned(),
+                LAVENDER,
+                "…",
+                LAVENDER,
+            ),
+            ringtone_native::ServiceStatus::MissingGameFolder => (
+                tr("Select folder (audio.rpf)").to_owned(),
+                UPDATE_AMBER,
+                "↗",
+                UPDATE_AMBER,
+            ),
+            ringtone_native::ServiceStatus::InvalidFolder => (
+                tr("audio.rpf not found").to_owned(),
+                UPDATE_AMBER,
+                "!",
+                UPDATE_AMBER,
+            ),
+            ringtone_native::ServiceStatus::HookUnavailable => (
+                tr("Audio hook unavailable").to_owned(),
+                [156, 144, 175, 255],
+                "!",
+                [156, 144, 175, 255],
+            ),
+            ringtone_native::ServiceStatus::Initializing => (
+                tr("Checking audio.rpf...").to_owned(),
+                LAVENDER,
+                "⟳",
+                LAVENDER,
+            ),
+        };
+    panel(
+        pixels,
+        19,
+        816,
+        474,
+        72,
+        13,
+        if focused { LAVENDER } else { [61, 57, 73, 255] },
+    );
+    panel(
+        pixels,
+        22,
+        819,
+        468,
+        66,
+        10,
+        if focused {
+            [51, 43, 67, 255]
+        } else {
+            [38, 38, 48, 255]
+        },
+    );
+    centered_row_text(pixels, 38, 840, 380, tr("Game folder"), 24, [247; 4]);
+    centered_row_text(pixels, 38, 865, 380, &subtitle, 20, subtitle_color);
+    centered_row_text(pixels, 442, 852, 39, icon, 26, icon_color);
 }
 
 fn draw_update_panel(base: Arc<Frame>, state: &UpdatePanel) -> Arc<Frame> {
@@ -3351,24 +3457,20 @@ fn editor_controls() -> (i16, i16, i16, bool, bool) {
 
 fn poll_navigation() {
     let mut previous = u16::MAX;
-    let mut previous_shortcut = 15;
     let mut tab_was_down = false;
     let mut keys = [0; 256];
     loop {
         std::thread::sleep(std::time::Duration::from_millis(16));
         if !found() {
             previous = u16::MAX;
-            let overlay = crate::integration::shortcut_probe::presentation();
-            SHORTCUT_DISPLAY.store(overlay.map_or(0, |_| 1), Ordering::Release);
-            if overlay.is_some() {
-                let buttons = directions();
-                crate::integration::shortcut_probe::navigation(buttons & !previous_shortcut & 15);
-                previous_shortcut = buttons;
-            } else {
-                previous_shortcut = 15;
-            }
+            SHORTCUT_DISPLAY.store(0, Ordering::Release);
             continue;
         }
+
+        let buttons = directions();
+        let edges = buttons & !previous;
+        let pressed = edges & 15;
+        previous = buttons;
 
         let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let update = update::status();
@@ -3385,7 +3487,7 @@ fn poll_navigation() {
                 && !matches!(display.update, UpdateStatus::Available(_))
                 && !display.install.in_progress()
             {
-                display.screen = Screen::Settings(SETTINGS_LANGUAGE);
+                display.screen = Screen::Settings(SETTINGS_GAME_FOLDER);
             }
             let screen = display.screen;
             if !display.refreshing
@@ -3419,6 +3521,12 @@ fn poll_navigation() {
             display.refreshing = false;
             if display.screen == current && found() {
                 let (files, active) = wallpaper::gallery(display.gallery_filter);
+                if !LOGGED_CATALOG_READY.swap(true, Ordering::AcqRel) {
+                    log_event(&format!(
+                        "BSVI: initial wallpaper catalog ready ({} items)",
+                        files.len()
+                    ));
+                }
                 let screen = if let Screen::Gallery { selected, scroll } = current {
                     let selected = gallery_index(&files, selected_key.as_deref(), selected);
                     Screen::Gallery {
@@ -3431,12 +3539,12 @@ fn poll_navigation() {
                 show(&mut display, screen, &files, active.as_deref());
             }
         }
-        let buttons = directions();
-        let edges = buttons & !previous;
-        let pressed = edges & 15;
-        previous = buttons;
-        if let Some(editor) = display.editor.as_mut() {
-            if editor.save_requested || (editor.image.is_none() && editor.status.is_none()) {
+        if display.editor.is_some() {
+            let needs_job = display.editor.as_ref().is_some_and(|editor| {
+                editor.save_requested || (editor.image.is_none() && editor.status.is_none())
+            });
+            if needs_job {
+                let editor = display.editor.as_ref().unwrap();
                 let token = editor.token.clone();
                 let job = editor.save_requested;
                 let crop = editor.crop;
@@ -3476,9 +3584,14 @@ fn poll_navigation() {
                 show(&mut display, screen, &files, active.as_deref());
                 continue;
             }
+            drop(display);
             let now = std::time::Instant::now();
             let (x, y, zoom, left, right) = editor_controls();
             let tab = unsafe { GetAsyncKeyState(9) } < 0;
+            display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(editor) = display.editor.as_mut() else {
+                continue;
+            };
             let old_focus = editor.save_focused;
             if left {
                 editor.save_focused = false;
@@ -3609,6 +3722,7 @@ fn poll_navigation() {
             }
             if changed || open_options {
                 display.frame = Some(draw_ringtones(ringtones));
+                publish_snapshot(&display);
             }
             continue;
         }
@@ -3641,12 +3755,15 @@ fn poll_navigation() {
                     {
                         SETTINGS_UPDATE
                     } else {
-                        SETTINGS_LANGUAGE
+                        SETTINGS_GAME_FOLDER
                     },
                 ),
                 _ => row,
             };
-            let mut changed = next != row;
+            let folder_rev = ringtone_native::status_revision();
+            let folder_changed = folder_rev != display.game_folder_rev;
+            display.game_folder_rev = folder_rev;
+            let mut changed = next != row || folder_changed;
             if row == SETTINGS_PREVIEW && matches!(pressed, 4 | 8) {
                 let current = ringtone_preview::volume();
                 let value = if pressed == 4 {
@@ -3664,17 +3781,19 @@ fn poll_navigation() {
                 }
             }
             if row == SETTINGS_BLUR && matches!(pressed, 4 | 8) {
-                let current = display
-                    .blur_draft
-                    .unwrap_or_else(|| wallpaper::settings().blur);
+                let current = wallpaper::settings().blur;
                 let value = if pressed == 4 {
                     current.saturating_sub(wallpaper::BLUR_STEP)
                 } else {
                     (current + wallpaper::BLUR_STEP).min(100)
                 };
-                changed = value != current;
-                if changed {
-                    display.blur_draft = Some(value);
+                if value != current {
+                    match wallpaper::change_setting(wallpaper::Setting::Blur(value)) {
+                        Ok(()) => changed = true,
+                        Err(error) => {
+                            log_event(&format!("BSVI: could not save blur ({error})"))
+                        }
+                    }
                 }
             }
             if changed {
@@ -3774,8 +3893,12 @@ fn poll_navigation() {
             _ => index,
         };
         if next == index {
-            if let Some(preview) = &mut display.preview {
-                preview.update();
+            let preview_updated = display
+                .preview
+                .as_mut()
+                .is_some_and(|preview| preview.update());
+            if preview_updated {
+                publish_snapshot(&display);
             }
             prepare_gallery_media(&mut display, &files);
             continue;
@@ -3897,6 +4020,7 @@ fn load_gallery_media(job: GalleryMedia) {
                 next: now,
                 card: None,
             });
+            publish_snapshot(&display);
         }
     }
 }
@@ -3917,7 +4041,6 @@ mod tests {
         let menu = draw_gallery_menu(gallery.clone(), 0);
         let settings = draw_settings(
             SETTINGS_PREVIEW,
-            None,
             None,
             &UpdateStatus::Current,
             update::Install::Idle,

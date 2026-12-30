@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -32,22 +32,73 @@ const PACKET_COUNT: usize = 984;
 const FRAME: usize = 960;
 
 type Packet = [u8; PACKET_SIZE];
+type FramedPacket = [u8; PACKET_SIZE + 2];
 type Audio = Arc<[Packet]>;
+type FramedAudio = Arc<[FramedPacket]>;
 pub use ringtone_audio::{Clip, MAX_MS, Waveform};
 type Clips = HashMap<String, Clip>;
 type SelectionResult = Result<Option<Clip>, SelectionError>;
 struct Tone {
     name: String,
     audio: Audio,
+    framed: FramedAudio,
     clip: Option<Clip>,
 }
-static STOCK: OnceLock<HashMap<Packet, usize>> = OnceLock::new();
+struct StockBank {
+    packets: HashMap<Packet, usize>,
+    // 16,384-bit (2 KB) L1-hot prefix filter over the first 8 bytes of each stock packet.
+    prefix_filter: [u64; 256],
+}
+
+impl StockBank {
+    fn new(packets: HashMap<Packet, usize>) -> Self {
+        let mut prefix_filter = [0u64; 256];
+        for packet in packets.keys() {
+            let first8 = u64::from_le_bytes(packet[0..8].try_into().unwrap());
+            let (word, mask) = Self::prefix_slot(first8);
+            prefix_filter[word] |= mask;
+        }
+        Self {
+            packets,
+            prefix_filter,
+        }
+    }
+
+    #[inline(always)]
+    fn prefix_slot(first8: u64) -> (usize, u64) {
+        let h = (first8.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize;
+        (h >> 6, 1u64 << (h & 63))
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, first8: u64) -> bool {
+        let (word, mask) = Self::prefix_slot(first8);
+        (self.prefix_filter[word] & mask) != 0
+    }
+}
+
+static STOCK: OnceLock<StockBank> = OnceLock::new();
 static TONES: Mutex<[Option<Tone>; 2]> = Mutex::new([None, None]);
+static HAS_ACTIVE_TONE: AtomicBool = AtomicBool::new(false);
 static CLIPS: std::sync::LazyLock<Mutex<[Clips; 2]>> =
     std::sync::LazyLock::new(|| Mutex::new(std::array::from_fn(|_| HashMap::new())));
 static REVISION: AtomicUsize = AtomicUsize::new(0);
 static RINGTONE_CHANGES: Mutex<()> = Mutex::new(());
-static WORKER: OnceLock<SyncSender<Selection>> = OnceLock::new();
+static WORKER: OnceLock<SyncSender<WorkerCommand>> = OnceLock::new();
+static GAME_IMAGE: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_STATE: AtomicU8 = AtomicU8::new(0); // 0=init, 1=armed, 2=missing_game_dir, 3=hook_unavailable, 4=invalid_chosen_dir
+static STATUS_REVISION: AtomicUsize = AtomicUsize::new(0);
+static PICKER_OPEN: AtomicBool = AtomicBool::new(false);
+static RESOLVED_GAME_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceStatus {
+    Initializing,
+    Picking,
+    Armed(Option<String>),
+    MissingGameFolder,
+    InvalidFolder,
+    HookUnavailable,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionError {
     Unavailable,
@@ -60,6 +111,10 @@ struct Selection {
     clip: Option<Clip>,
     reply: mpsc::Sender<SelectionResult>,
 }
+enum WorkerCommand {
+    Select(Selection),
+    ConfigureGameDir(PathBuf),
+}
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static ENQUEUE: AtomicUsize = AtomicUsize::new(0);
 static DEQUEUE: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +122,11 @@ static DISCONNECT: AtomicUsize = AtomicUsize::new(0);
 static MATCHES: AtomicUsize = AtomicUsize::new(0);
 static RESULTS: AtomicUsize = AtomicUsize::new(0);
 static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_FIRST_ENQUEUE: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_SUSPECT: AtomicBool = AtomicBool::new(false);
+static LOGGED_NO_TONE: AtomicBool = AtomicBool::new(false);
+const RAGE_OPUS_ENQUEUE_RVA: usize = 0x4F20_AD0;
+static SUSPECT_OPUS_ENQUEUE: AtomicUsize = AtomicUsize::new(0);
 type CommandKey = (usize, u32, u32, u64);
 struct PendingPacket {
     original: usize,
@@ -77,6 +137,7 @@ struct PendingPacket {
 static PENDING: std::sync::LazyLock<Mutex<HashMap<CommandKey, PendingPacket>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static TIMED_OUT_AUDIO: Mutex<Vec<Audio>> = Mutex::new(Vec::new());
+static RETAINED_FRAMED: Mutex<Vec<FramedAudio>> = Mutex::new(Vec::new());
 
 #[link(name = "bcrypt")]
 unsafe extern "system" {
@@ -101,13 +162,38 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> usize;
     fn GetProcAddress(module: usize, name: *const u8) -> usize;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn FlushInstructionCache(process: *mut c_void, base: *const c_void, size: usize) -> i32;
 }
 
-pub fn set_directory(dll: &Path) {
-    if let Some(mods) = dll.parent() {
-        let _ = ROOT.set(mods.to_owned());
-        if let Err(error) = fs::create_dir_all(mods.join("BSVI").join("Ringtones")) {
+pub fn set_directory(plugin: &Path) {
+    if let Some(plugin_dir) = plugin.parent() {
+        let _ = ROOT.set(plugin_dir.to_owned());
+        let ringtones = plugin_dir.join("BSVI").join("Ringtones");
+        if let Err(error) = fs::create_dir_all(&ringtones) {
             log_event(&format!("BSVI: ringtone folder unavailable ({error})"));
+            return;
+        }
+        // Migrate ringtones from legacy standalone mods/BSVI/Ringtones when moving to VISE plugins/.
+        for ancestor in plugin_dir.ancestors().skip(1).take(2) {
+            let legacy = ancestor.join("mods").join("BSVI").join("Ringtones");
+            if legacy != ringtones && legacy.is_dir() {
+                if let Ok(entries) = fs::read_dir(&legacy) {
+                    for entry in entries.filter_map(Result::ok) {
+                        if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        if name.to_str().is_some_and(is_custom_ringtone) {
+                            let dest = ringtones.join(&name);
+                            if !dest.exists() {
+                                let _ = fs::copy(entry.path(), dest);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
         }
     }
 }
@@ -134,51 +220,193 @@ fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
-fn game_folder(root: &Path) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("BSVI_GAME_DIR") {
-        return Some(PathBuf::from(value));
+fn probe_game_dir(candidate: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
     }
-    let runner = root.parent()?;
-    // LARP-based runners pass the guest executable to their run command.
-    for arg in std::env::args_os().skip(1) {
-        let path = Path::new(&arg);
-        let folder = if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
-            path.parent()
-        } else if path.is_dir() {
-            Some(path)
-        } else {
-            None
-        };
-        if let Some(folder) = folder.filter(|folder| folder.join("audio.rpf").is_file()) {
-            return Some(folder.to_path_buf());
+    let base = if candidate.is_file() {
+        candidate.parent()?
+    } else {
+        candidate
+    };
+    for sub in [
+        base.to_path_buf(),
+        base.join("game"),
+        base.join("GTA6"),
+        base.join("content"),
+    ] {
+        if sub.join("audio.rpf").is_file() {
+            return Some(sub);
         }
     }
-    let local_game = fs::read_to_string(runner.join("game-dir.txt"))
-        .ok()
-        .map(|value| runner.join(value.trim().trim_matches('"')))
-        .filter(|folder| folder.join("audio.rpf").is_file());
-    let launcher_game = fs::read_to_string(runner.join("launcher.ini"))
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                if key.trim() != "game_dir" {
-                    return None;
+    if let Some(parent) = base.parent() {
+        if parent.join("audio.rpf").is_file() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
+}
+
+fn read_game_dir_txt(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    let line = text
+        .lines()
+        .map(|l| l.trim_start_matches('\u{FEFF}').trim().trim_matches('"'))
+        .find(|l| !l.is_empty())?;
+    let p = PathBuf::from(line);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        path.parent().map(|dir| dir.join(p))
+    }
+}
+
+fn read_ini_game_dir(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    let value = text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("game_dir") {
+            return None;
+        }
+        let value = value.trim().trim_matches('"');
+        (!value.is_empty()).then_some(value)
+    })?;
+    let p = PathBuf::from(value);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        path.parent().map(|dir| dir.join(p))
+    }
+}
+
+fn read_json_game_dir(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    for key in ["\"game_dir\"", "\"gameDir\"", "\"gamePath\"", "\"game_path\"", "\"gtaPath\""] {
+        let Some(pos) = text.find(key) else {
+            continue;
+        };
+        let rest = &text[pos + key.len()..];
+        let Some(colon) = rest.find(':') else {
+            continue;
+        };
+        let after_colon = rest[colon + 1..].trim_start();
+        let Some(after_quote) = after_colon.strip_prefix('"') else {
+            continue;
+        };
+        let mut raw = String::new();
+        let mut chars = after_quote.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    raw.push(escaped);
                 }
-                let value = value.trim().trim_matches('"');
-                (!value.is_empty()).then(|| runner.join(value))
-            })
-        })
-        .filter(|folder| folder.join("audio.rpf").is_file());
-    local_game.or(launcher_game).or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .filter(|folder| folder.join("audio.rpf").is_file())
-    })
+            } else if ch == '"' {
+                break;
+            } else {
+                raw.push(ch);
+            }
+        }
+        if !raw.is_empty() {
+            if let Some(found) = probe_game_dir(Path::new(&raw)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn game_folder(root: &Path) -> Option<PathBuf> {
+    // 1. User-configured game folder saved by BetterSettings (%LOCALAPPDATA%\BetterSettings\settings.ini)
+    if let Some(saved) = crate::config::read(|cfg| cfg.game_dir.clone())
+        .map(PathBuf::from)
+        .and_then(|dir| probe_game_dir(&dir))
+    {
+        return Some(saved);
+    }
+    // 2. Portable override beside plugins\BSVI\game-dir.txt
+    if let Some(portable) = read_game_dir_txt(&root.join("BSVI").join("game-dir.txt"))
+        .and_then(|dir| probe_game_dir(&dir))
+    {
+        return Some(portable);
+    }
+    // 3. Explicit environment variables used by BSVI / VISE / LARP runners
+    for var in ["BSVI_GAME_DIR", "VISE_GAME_DIR", "LARP_GAME_DIR", "VICTORY_GAME_EXE"] {
+        if let Some(value) = std::env::var_os(var) {
+            if let Some(found) = probe_game_dir(Path::new(&value)) {
+                return Some(found);
+            }
+        }
+    }
+    // 4. Guest executable or folder passed on the runner command line
+    for arg in std::env::args_os().skip(1) {
+        if let Some(found) = probe_game_dir(Path::new(&arg)) {
+            return Some(found);
+        }
+    }
+    // 5. Walk up to 5 ancestor folders to handle <runner>/plugins/, <runner>/vise/plugins/,
+    // and nested runner layouts such as Suspect/native/native/plugins/.
+    for runner in root.ancestors().skip(1).take(5) {
+        if let Some(found) = probe_game_dir(runner) {
+            return Some(found);
+        }
+        if let Some(found) = read_game_dir_txt(&runner.join("game-dir.txt"))
+            .and_then(|dir| probe_game_dir(&dir))
+        {
+            return Some(found);
+        }
+        for ini_name in ["launcher.ini", "vise.ini"] {
+            if let Some(found) = read_ini_game_dir(&runner.join(ini_name))
+                .and_then(|dir| probe_game_dir(&dir))
+            {
+                return Some(found);
+            }
+        }
+        for json_name in ["launcher-config.json", "config.json", "settings.json"] {
+            if let Some(found) = read_json_game_dir(&runner.join(json_name)) {
+                return Some(found);
+            }
+        }
+    }
+    // 6. Standard runner appdata locations (Suspect, Darner, Hustler, VODKA, Tequila)
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        for dir in [
+            local.join("Suspect"),
+            local.join("Darner"),
+            local.join("Hustler"),
+            local.join("VODKA"),
+            local.join("app.skuza.vodka"),
+        ] {
+            if let Some(found) = read_game_dir_txt(&dir.join("game-dir.txt"))
+                .and_then(|d| probe_game_dir(&d))
+            {
+                return Some(found);
+            }
+            for json_name in ["launcher-config.json", "config.json", "settings.json"] {
+                if let Some(found) = read_json_game_dir(&dir.join(json_name)) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        for dir in [
+            roaming.join("Darner"),
+            roaming.join("app.tequila.launcher"),
+            roaming.join("app.skuza.vodka"),
+        ] {
+            if let Some(found) = read_game_dir_txt(&dir.join("game-dir.txt"))
+                .and_then(|d| probe_game_dir(&d))
+            {
+                return Some(found);
+            }
+            if let Some(found) = read_json_game_dir(&dir.join("launcher-config.json")) {
+                return Some(found);
+            }
+        }
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|folder| probe_game_dir(&folder))
 }
 
 pub fn catalog() -> std::io::Result<Vec<String>> {
@@ -318,43 +546,456 @@ fn encode(pcm: &[f32]) -> Result<Vec<Packet>, String> {
     Ok(packets)
 }
 
+fn set_service_state(state: u8) {
+    SERVICE_STATE.store(state, Ordering::Release);
+    STATUS_REVISION.fetch_add(1, Ordering::Release);
+}
+
+fn try_load_stock_from(game: &Path) -> Result<(), String> {
+    if STOCK.get().is_some() {
+        return Ok(());
+    }
+    let stock = StockBank::new(stock_packets(&game.join("audio.rpf"))?);
+    let _ = STOCK.set(stock);
+    *RESOLVED_GAME_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(game.to_path_buf());
+    STATUS_REVISION.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+enum InitOutcome {
+    Armed,
+    MissingGameDir,
+    PendingAudioHook(String),
+    Failed,
+}
+
+fn try_initialize_once(
+    root: &Path,
+    image: usize,
+    explicit: Option<&Path>,
+    logged_missing: &mut bool,
+) -> InitOutcome {
+    let found = explicit
+        .and_then(probe_game_dir)
+        .or_else(|| game_folder(root));
+    let Some(game) = found else {
+        if !*logged_missing {
+            *logged_missing = true;
+            log_event(
+                "BSVI native ringtone: game folder with audio.rpf not found — select it in BetterSettings Settings or VISE Menu",
+            );
+        }
+        return InitOutcome::MissingGameDir;
+    };
+    if let Err(error) = try_load_stock_from(&game) {
+        log_event(&format!(
+            "BSVI native ringtone: stock audio retained ({error}) [folder={}]",
+            game.display()
+        ));
+        return InitOutcome::MissingGameDir;
+    }
+    if image == 0 {
+        return InitOutcome::PendingAudioHook("game image base unavailable".into());
+    }
+    let imports = match audio_imports(image) {
+        Ok(imports) => imports,
+        Err(error) => return InitOutcome::PendingAudioHook(error),
+    };
+    let provider = module_name(imports.targets[0]);
+    let target_addrs = imports.targets;
+    if let Err(error) = install(image, imports) {
+        log_event(&format!(
+            "BSVI native ringtone: stock audio retained ({error})"
+        ));
+        return InitOutcome::Failed;
+    }
+    restore_choices();
+    log_event(&format!(
+        "BSVI native ringtone: armed via {provider} (deq=0x{:X} disc=0x{:X} enq=0x{:X})",
+        target_addrs[0], target_addrs[1], target_addrs[2]
+    ));
+    let _ = install_suspect_opus_hook(image);
+    set_service_state(1);
+    REVISION.fetch_add(1, Ordering::Release);
+    InitOutcome::Armed
+}
+
 pub fn prepare(image: usize) {
+    GAME_IMAGE.store(image, Ordering::Release);
     let Some(root) = ROOT.get() else {
         return;
     };
-    let (sender, receiver) = mpsc::sync_channel::<Selection>(1);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerCommand>(4);
     let started = std::thread::Builder::new()
         .name("BSVI native ringtone".into())
         .spawn(move || {
-            let result = game_folder(root)
-                .ok_or_else(|| "game folder with audio.rpf not found".to_owned())
-                .and_then(|game| stock_packets(&game.join("audio.rpf")))
-                .and_then(|stock| {
-                    STOCK
-                        .set(stock)
-                        .map_err(|_| "ringtone already initialized".to_owned())
-                });
-            if let Err(error) = result {
-                log_event(&format!(
-                    "BSVI native ringtone: stock audio retained ({error})"
-                ));
-                return;
-            }
-            let mut armed = arm_audio(image, Duration::from_secs(3));
-            for selection in receiver {
-                if !armed {
-                    armed = arm_audio(image, Duration::from_millis(750));
+            let mut armed = false;
+            let mut logged_missing = false;
+            let mut last_hook_error: Option<String> = None;
+            let mut retry_until: Option<Instant> =
+                Some(Instant::now() + Duration::from_secs(45));
+            let mut verify_at: Option<Instant> = None;
+
+            match try_initialize_once(root, image, None, &mut logged_missing) {
+                InitOutcome::Armed => {
+                    armed = true;
+                    retry_until = None;
+                    verify_at = Some(Instant::now() + Duration::from_secs(6));
                 }
-                let result = if armed {
-                    save_selection(selection.person, selection.name.as_deref(), selection.clip)
+                InitOutcome::MissingGameDir => {
+                    set_service_state(2);
+                    retry_until = None;
+                }
+                InitOutcome::PendingAudioHook(err) => {
+                    last_hook_error = Some(err);
+                }
+                InitOutcome::Failed => {
+                    set_service_state(3);
+                    retry_until = None;
+                }
+            }
+
+            loop {
+                let command = if !armed && retry_until.is_some() {
+                    match receiver.recv_timeout(Duration::from_millis(500)) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let img = GAME_IMAGE.load(Ordering::Acquire);
+                            match try_initialize_once(root, img, None, &mut logged_missing) {
+                                InitOutcome::Armed => {
+                                    armed = true;
+                                    retry_until = None;
+                                    last_hook_error = None;
+                                    verify_at = Some(Instant::now() + Duration::from_secs(6));
+                                }
+                                InitOutcome::MissingGameDir => {
+                                    set_service_state(2);
+                                    retry_until = None;
+                                }
+                                InitOutcome::PendingAudioHook(err) => {
+                                    last_hook_error = Some(err);
+                                    if retry_until
+                                        .is_some_and(|deadline| Instant::now() >= deadline)
+                                    {
+                                        if let Some(reason) = last_hook_error.take() {
+                                            log_event(&format!(
+                                                "BSVI native ringtone: stock audio retained ({reason})"
+                                            ));
+                                        }
+                                        set_service_state(3);
+                                        retry_until = None;
+                                    }
+                                }
+                                InitOutcome::Failed => {
+                                    set_service_state(3);
+                                    retry_until = None;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if armed && verify_at.is_some() {
+                    let wait = verify_at
+                        .unwrap()
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(50));
+                    match receiver.recv_timeout(wait) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let img = GAME_IMAGE.load(Ordering::Acquire);
+                            let _ = verify_or_rehook_iat(img);
+                            verify_at = None;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 } else {
-                    Err(SelectionError::Unavailable)
+                    match receiver.recv() {
+                        Ok(command) => command,
+                        Err(_) => break,
+                    }
                 };
-                let _ = selection.reply.send(result);
+
+                match command {
+                    WorkerCommand::ConfigureGameDir(chosen) => {
+                        let Some(game) = probe_game_dir(&chosen) else {
+                            if SERVICE_STATE.load(Ordering::Acquire) != 1 {
+                                set_service_state(4);
+                            }
+                            log_event(&format!(
+                                "BSVI native ringtone: '{}' does not contain audio.rpf",
+                                chosen.display()
+                            ));
+                            continue;
+                        };
+                        if let Err(err) = crate::config::update(|cfg| {
+                            cfg.game_dir = Some(game.to_string_lossy().into_owned());
+                        }) {
+                            log_event(&format!(
+                                "BSVI native ringtone: could not save game folder ({err})"
+                            ));
+                        } else {
+                            log_event(&format!(
+                                "BSVI native ringtone: saved game folder '{}'",
+                                game.display()
+                            ));
+                        }
+                        if !armed {
+                            logged_missing = false;
+                            let img = GAME_IMAGE.load(Ordering::Acquire);
+                            match try_initialize_once(root, img, Some(&game), &mut logged_missing)
+                            {
+                                InitOutcome::Armed => {
+                                    armed = true;
+                                    retry_until = None;
+                                    last_hook_error = None;
+                                    verify_at = Some(Instant::now() + Duration::from_secs(6));
+                                }
+                                InitOutcome::MissingGameDir => {
+                                    set_service_state(2);
+                                    retry_until = None;
+                                }
+                                InitOutcome::PendingAudioHook(err) => {
+                                    last_hook_error = Some(err);
+                                    set_service_state(0);
+                                    retry_until =
+                                        Some(Instant::now() + Duration::from_secs(15));
+                                }
+                                InitOutcome::Failed => {
+                                    set_service_state(3);
+                                    retry_until = None;
+                                }
+                            }
+                        } else {
+                            *RESOLVED_GAME_DIR
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(game);
+                            STATUS_REVISION.fetch_add(1, Ordering::Release);
+                            REVISION.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    WorkerCommand::Select(selection) => {
+                        let img = GAME_IMAGE.load(Ordering::Acquire);
+                        if !armed {
+                            match try_initialize_once(root, img, None, &mut logged_missing) {
+                                InitOutcome::Armed => {
+                                    armed = true;
+                                    retry_until = None;
+                                    last_hook_error = None;
+                                }
+                                InitOutcome::MissingGameDir => {
+                                    set_service_state(2);
+                                }
+                                InitOutcome::PendingAudioHook(err) => {
+                                    if retry_until.is_none() {
+                                        log_event(&format!(
+                                            "BSVI native ringtone: stock audio retained ({err})"
+                                        ));
+                                        set_service_state(3);
+                                    } else {
+                                        last_hook_error = Some(err);
+                                    }
+                                }
+                                InitOutcome::Failed => {
+                                    set_service_state(3);
+                                    retry_until = None;
+                                }
+                            }
+                        } else {
+                            let _ = verify_or_rehook_iat(img);
+                        }
+                        let result = if armed {
+                            save_selection(
+                                selection.person,
+                                selection.name.as_deref(),
+                                selection.clip,
+                            )
+                        } else {
+                            Err(SelectionError::Unavailable)
+                        };
+                        let _ = selection.reply.send(result);
+                        if armed {
+                            log_diagnostics();
+                        }
+                    }
+                }
             }
         });
     if started.is_ok() {
         let _ = WORKER.set(sender);
+    }
+}
+
+pub fn needs_game_folder() -> bool {
+    matches!(SERVICE_STATE.load(Ordering::Acquire), 2 | 4)
+}
+
+pub fn status_revision() -> usize {
+    STATUS_REVISION.load(Ordering::Acquire)
+}
+
+pub fn service_status() -> ServiceStatus {
+    if PICKER_OPEN.load(Ordering::Acquire) {
+        return ServiceStatus::Picking;
+    }
+    match SERVICE_STATE.load(Ordering::Acquire) {
+        1 => {
+            let folder = RESOLVED_GAME_DIR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            ServiceStatus::Armed(folder)
+        }
+        2 => ServiceStatus::MissingGameFolder,
+        3 => ServiceStatus::HookUnavailable,
+        4 => ServiceStatus::InvalidFolder,
+        _ => ServiceStatus::Initializing,
+    }
+}
+
+pub fn status_label() -> String {
+    match service_status() {
+        ServiceStatus::Picking => "Selecting folder...".to_string(),
+        ServiceStatus::Armed(Some(name)) => format!("Armed ({name})"),
+        ServiceStatus::Armed(None) => "Armed".to_string(),
+        ServiceStatus::MissingGameFolder => "Select game folder (audio.rpf)".to_string(),
+        ServiceStatus::HookUnavailable => "Audio hook unavailable".to_string(),
+        ServiceStatus::InvalidFolder => "No audio.rpf in chosen folder".to_string(),
+        ServiceStatus::Initializing => "Initializing...".to_string(),
+    }
+}
+
+pub fn pick_game_folder_async() {
+    if PICKER_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    STATUS_REVISION.fetch_add(1, Ordering::Release);
+    let _ = std::thread::Builder::new()
+        .name("BSVI game folder picker".into())
+        .spawn(|| {
+            if let Some(chosen) = folder_picker::pick_folder(
+                "Select GTA VI game folder (the folder containing audio.rpf)",
+            ) {
+                if let Some(game) = probe_game_dir(&chosen) {
+                    if let Some(worker) = WORKER.get() {
+                        let _ = worker.send(WorkerCommand::ConfigureGameDir(game));
+                    } else {
+                        let _ = crate::config::update(|cfg| {
+                            cfg.game_dir = Some(game.to_string_lossy().into_owned());
+                        });
+                        log_event(&format!(
+                            "BSVI native ringtone: saved game folder '{}' (restart to arm)",
+                            game.display()
+                        ));
+                    }
+                } else {
+                    if SERVICE_STATE.load(Ordering::Acquire) != 1 {
+                        set_service_state(4);
+                    }
+                    log_event(&format!(
+                        "BSVI native ringtone: selected folder '{}' does not contain audio.rpf",
+                        chosen.display()
+                    ));
+                }
+            }
+            PICKER_OPEN.store(false, Ordering::Release);
+            STATUS_REVISION.fetch_add(1, Ordering::Release);
+        });
+}
+
+#[cfg(windows)]
+mod folder_picker {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_EDITBOX: u32 = 0x0010;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: *mut c_void,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *const c_void,
+        lparam: isize,
+        i_image: i32,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    pub fn pick_folder(title: &str) -> Option<PathBuf> {
+        let mut title_wide: Vec<u16> = title.encode_utf16().collect();
+        title_wide.push(0);
+        let mut display_name = vec![0u16; 260];
+        let mut path_buf = vec![0u16; 1024];
+
+        // SAFETY: STA COM initialization on dedicated background picker thread.
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let com_inited = hr >= 0;
+
+        let mut bi = BrowseInfoW {
+            hwnd_owner: std::ptr::null_mut(),
+            pidl_root: std::ptr::null(),
+            psz_display_name: display_name.as_mut_ptr(),
+            lpsz_title: title_wide.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+            lpfn: std::ptr::null(),
+            lparam: 0,
+            i_image: 0,
+        };
+
+        // SAFETY: `bi` references valid buffers for the lifetime of the modal dialog.
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        let chosen = if !pidl.is_null() {
+            // SAFETY: `pidl` was returned by `SHBrowseForFolderW`; `path_buf` holds >= MAX_PATH u16s.
+            let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) } != 0;
+            // SAFETY: PIDLs returned by `SHBrowseForFolderW` must be freed via `CoTaskMemFree`.
+            unsafe { CoTaskMemFree(pidl) };
+            if ok {
+                let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&path_buf[..len])))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if com_inited {
+            // SAFETY: Balanced with successful `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+        chosen
+    }
+}
+
+#[cfg(not(windows))]
+mod folder_picker {
+    use std::path::PathBuf;
+    pub fn pick_folder(_title: &str) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -377,28 +1018,56 @@ pub fn select(
     WORKER
         .get()
         .ok_or(SelectionError::Unavailable)?
-        .try_send(Selection {
+        .try_send(WorkerCommand::Select(Selection {
             person,
             name,
             clip,
             reply,
-        })
+        }))
         .map_err(|_| SelectionError::Unavailable)?;
     Ok(receiver)
 }
 
-fn preference(person: Protagonist) -> Option<PathBuf> {
-    wallpaper::preference_path(match person {
-        Protagonist::Jason => "ringtone-jason.txt",
-        Protagonist::Lucia => "ringtone-lucia.txt",
-    })
+fn frame_audio(packets: &[Packet]) -> FramedAudio {
+    let framed: Vec<FramedPacket> = packets
+        .iter()
+        .map(|packet| {
+            let mut out = [0u8; PACKET_SIZE + 2];
+            out[0] = 0x40;
+            out[1] = 0x01;
+            out[2..].copy_from_slice(packet);
+            out
+        })
+        .collect();
+    framed.into()
+}
+
+fn retain_old_framed(old: Option<Tone>) {
+    if SUSPECT_OPUS_ENQUEUE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(tone) = old else {
+        return;
+    };
+    let mut retained = RETAINED_FRAMED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !retained.iter().any(|a| Arc::ptr_eq(a, &tone.framed)) {
+        if retained.len() >= 8 {
+            retained.remove(0);
+        }
+        retained.push(tone.framed);
+    }
 }
 
 fn load_tone(name: &str, clip: Option<Clip>) -> Result<Tone, String> {
-    let audio = preview_audio(name, clip)?;
+    let pcm = preview_audio(name, clip)?;
+    let encoded = encode(&pcm)?;
+    let framed = frame_audio(&encoded);
     Ok(Tone {
         name: name.to_owned(),
-        audio: encode(&audio)?.into(),
+        audio: encoded.into(),
+        framed,
         clip,
     })
 }
@@ -412,34 +1081,23 @@ fn restore_choices() {
     let mut restored: [Option<Tone>; 2] = [None, None];
     let mut restored_clips: [Clips; 2] = std::array::from_fn(|_| Clips::new());
     for person in [Protagonist::Jason, Protagonist::Lucia] {
-        let data = preference(person).map(|path| fs::read_to_string(path));
+        let (pref, saved_clips) = crate::config::read(|cfg| {
+            let profile = &cfg.profiles[person.index()];
+            (profile.ringtone.clone(), profile.ringtone_clips.clone())
+        });
         let mut clips = Clips::new();
-        let name = match data {
-            Some(Ok(ref data)) => {
-                for line in data.lines().skip(1) {
-                    let Some(record) = line.strip_prefix("clip=") else {
-                        continue;
-                    };
-                    let mut fields = record.splitn(3, ',');
-                    let (Some(start), Some(end), Some(name)) =
-                        (fields.next(), fields.next(), fields.next())
-                    else {
-                        continue;
-                    };
-                    if let (Ok(start_ms), Ok(end_ms)) = (start.parse(), end.parse()) {
-                        let clip = Clip { start_ms, end_ms };
-                        if clip.valid() && files.iter().any(|file| file == name) {
-                            clips.insert(name.to_owned(), clip);
-                        }
-                    }
-                }
-                data.lines()
-                    .next()
-                    .and_then(|line| line.strip_prefix("file="))
-                    .and_then(|name| files.iter().find(|file| file.as_str() == name))
+        for (clip_name, (start_ms, end_ms)) in saved_clips {
+            let clip = Clip { start_ms, end_ms };
+            if clip.valid() && files.iter().any(|file| file == &clip_name) {
+                clips.insert(clip_name, clip);
             }
-            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => legacy,
-            _ => None,
+        }
+        let name = match pref {
+            crate::config::RingtonePreference::File(ref saved_name) => {
+                files.iter().find(|file| file.as_str() == saved_name.as_str())
+            }
+            crate::config::RingtonePreference::Unset => legacy,
+            crate::config::RingtonePreference::Original => None,
         };
         let clip = name.and_then(|name| clips.get(name).copied());
         restored_clips[person.index()] = clips;
@@ -454,6 +1112,7 @@ fn restore_choices() {
                         Ok(Tone {
                             name: name.clone(),
                             audio: tone.audio.clone(),
+                            framed: tone.framed.clone(),
                             clip,
                         })
                     },
@@ -482,7 +1141,15 @@ fn restore_choices() {
         clips.retain(|name, _| audio_path(name).is_ok());
     }
     *CLIPS.lock().unwrap_or_else(|error| error.into_inner()) = restored_clips;
-    *TONES.lock().unwrap_or_else(|error| error.into_inner()) = restored;
+    let previous = {
+        let mut tones = TONES.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::mem::replace(&mut *tones, restored);
+        HAS_ACTIVE_TONE.store(tones[0].is_some() || tones[1].is_some(), Ordering::Release);
+        previous
+    };
+    for old in previous {
+        retain_old_framed(old);
+    }
     REVISION.fetch_add(1, Ordering::Release);
 }
 
@@ -521,7 +1188,13 @@ fn save_selection(
         SelectionError::SaveFailed
     })?;
     all[person.index()] = clips;
-    TONES.lock().unwrap_or_else(|error| error.into_inner())[person.index()] = tone;
+    let previous = {
+        let mut tones = TONES.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::mem::replace(&mut tones[person.index()], tone);
+        HAS_ACTIVE_TONE.store(tones[0].is_some() || tones[1].is_some(), Ordering::Release);
+        previous
+    };
+    retain_old_framed(previous);
     REVISION.fetch_add(1, Ordering::Release);
     log_event(&format!(
         "BSVI ringtone: {} selected {name:?}",
@@ -546,9 +1219,13 @@ pub fn delete(name: &str) -> Result<(), String> {
         let active = tones[index]
             .as_ref()
             .is_some_and(|tone| tone.name.eq_ignore_ascii_case(name));
-        if active {
-            tones[index] = None;
-        }
+        let previous = if active {
+            let taken = tones[index].take();
+            HAS_ACTIVE_TONE.store(tones[0].is_some() || tones[1].is_some(), Ordering::Release);
+            taken
+        } else {
+            None
+        };
         let clips = &mut all[index];
         let count = clips.len();
         clips.retain(|file, _| !file.eq_ignore_ascii_case(name));
@@ -559,6 +1236,7 @@ pub fn delete(name: &str) -> Result<(), String> {
         let clips = clips.clone();
         drop(tones);
         drop(all);
+        retain_old_framed(previous);
         if let Err(error) = write_selection(person, current.as_deref(), &clips) {
             log_event(&format!(
                 "BSVI ringtone: could not update {} after deletion ({error})",
@@ -571,16 +1249,19 @@ pub fn delete(name: &str) -> Result<(), String> {
 }
 
 fn write_selection(person: Protagonist, name: Option<&str>, clips: &Clips) -> std::io::Result<()> {
-    let path = preference(person)
-        .ok_or_else(|| std::io::Error::other("ringtone preferences unavailable"))?;
-    let mut value = name.map_or_else(|| "original".to_owned(), |name| format!("file={name}"));
-    let mut ordered: Vec<_> = clips.iter().collect();
-    ordered.sort_unstable_by_key(|(name, _)| *name);
-    for (name, clip) in ordered {
-        use std::fmt::Write;
-        let _ = write!(value, "\nclip={},{},{}", clip.start_ms, clip.end_ms, name);
-    }
-    wallpaper::write_preference(&path, &value)
+    let pref = match name {
+        Some(name) => crate::config::RingtonePreference::File(name.to_owned()),
+        None => crate::config::RingtonePreference::Original,
+    };
+    let saved_clips: std::collections::BTreeMap<String, (u64, u64)> = clips
+        .iter()
+        .map(|(name, clip)| (name.clone(), (clip.start_ms, clip.end_ms)))
+        .collect();
+    crate::config::update(|cfg| {
+        let profile = &mut cfg.profiles[person.index()];
+        profile.ringtone = pref;
+        profile.ringtone_clips = saved_clips;
+    })
 }
 
 fn slot_has_import(image: usize, lookup: usize, expected: &[u8]) -> bool {
@@ -602,31 +1283,6 @@ const IMPORTS: [(usize, usize, &[u8]); 3] = [
     (0x679_4150, 0x679_2CD8, b"XApuDisconnect\0"),
     (0x679_4158, 0x679_2CE0, b"XApuEnqueueCommand\0"),
 ];
-
-fn arm_audio(image: usize, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let imports = loop {
-        match audio_imports(image) {
-            Ok(imports) => break imports,
-            Err(error) if Instant::now() >= deadline => {
-                log_event(&format!(
-                    "BSVI native ringtone: stock audio retained ({error})"
-                ));
-                return false;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(125)),
-        }
-    };
-    if let Err(error) = install(image, imports) {
-        log_event(&format!(
-            "BSVI native ringtone: stock audio retained ({error})"
-        ));
-        return false;
-    }
-    restore_choices();
-    log_event("BSVI native ringtone: armed (the Dreamy ringtone slot)");
-    true
-}
 
 fn executable(address: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -673,13 +1329,41 @@ fn branch_target(address: usize, bytes: &[u8; 16]) -> Option<usize> {
     }
 }
 
-fn audio_target(mut address: usize, host: usize, size: usize, export: usize) -> Option<usize> {
+fn module_handle(address: usize) -> Option<*mut c_void> {
+    let mut module = std::ptr::null_mut();
+    const FROM_ADDRESS_UNCHANGED: u32 = 4 | 2;
+    let ok = unsafe {
+        crate::GetModuleHandleExW(FROM_ADDRESS_UNCHANGED, address as *const u16, &mut module)
+    };
+    (ok != 0 && !module.is_null()).then_some(module)
+}
+
+fn self_module() -> Option<*mut c_void> {
+    module_handle(self_module as *const () as usize)
+}
+
+fn audio_target(
+    mut address: usize,
+    host: usize,
+    size: usize,
+    export: usize,
+    image: usize,
+    self_mod: Option<*mut c_void>,
+) -> Option<usize> {
     for _ in 0..4 {
         if !executable(address) {
             return None;
         }
         if address == export || matches!(address.checked_sub(host), Some(rva) if rva < size) {
             return Some(address);
+        }
+        if let Some(module) = module_handle(address) {
+            // Accept Xbox HLE runtime DLLs (e.g. suspect_native.dll) while refusing
+            // our own plugin module or the guest image itself.
+            if Some(module) != self_mod && (module as usize) != image {
+                return Some(address);
+            }
+            return None;
         }
         let mut bytes = [0; 16];
         if !read_memory(address, &mut bytes) {
@@ -691,19 +1375,14 @@ fn audio_target(mut address: usize, host: usize, size: usize, export: usize) -> 
 }
 
 fn module_name(address: usize) -> String {
-    let mut module = std::ptr::null_mut();
-    const FROM_ADDRESS_UNCHANGED: u32 = 4 | 2;
-    if unsafe {
-        crate::GetModuleHandleExW(FROM_ADDRESS_UNCHANGED, address as *const u16, &mut module)
-    } == 0
-    {
+    let Some(module) = module_handle(address) else {
         return if executable(address) {
             "executable memory outside a loaded module"
         } else {
             "not executable"
         }
         .to_owned();
-    }
+    };
     let mut buffer = [0u16; 1024];
     let length =
         unsafe { crate::GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) }
@@ -735,6 +1414,7 @@ fn audio_imports(image: usize) -> Result<AudioImports, String> {
     }
     let size = u32::from_le_bytes(offset) as usize;
     let library = unsafe { GetModuleHandleW(windows::core::w!("xapu.dll").as_ptr()) };
+    let self_mod = self_module();
     let mut imports = AudioImports {
         slots: [0; 3],
         targets: [0; 3],
@@ -753,7 +1433,7 @@ fn audio_imports(image: usize) -> Result<AudioImports, String> {
         } else {
             unsafe { GetProcAddress(library, name.as_ptr()) }
         };
-        let Some(target) = audio_target(address, host, size, export) else {
+        let Some(target) = audio_target(address, host, size, export, image, self_mod) else {
             return Err(format!(
                 "{} points to {}",
                 String::from_utf8_lossy(&name[..name.len() - 1]),
@@ -791,15 +1471,225 @@ fn replace_audio_slot(address: usize, expected: usize, replacement: usize) -> bo
     }
 }
 
+fn our_replacements() -> [usize; 3] {
+    [
+        dequeue as *const () as usize,
+        disconnect as *const () as usize,
+        enqueue as *const () as usize,
+    ]
+}
+
+fn verify_or_rehook_iat(image: usize) -> bool {
+    if image == 0 || SERVICE_STATE.load(Ordering::Acquire) != 1 {
+        return false;
+    }
+    let expected = our_replacements();
+    let targets = [&DEQUEUE, &DISCONNECT, &ENQUEUE];
+    let self_mod = self_module();
+    let mut all_ok = true;
+    for (index, &(slot, _, name)) in IMPORTS.iter().enumerate() {
+        let mut raw = [0u8; 8];
+        if !read_memory(image + slot, &mut raw) {
+            all_ok = false;
+            continue;
+        }
+        let current = usize::from_le_bytes(raw);
+        if current == expected[index] {
+            continue;
+        }
+        let label = String::from_utf8_lossy(&name[..name.len() - 1]);
+        log_event(&format!(
+            "BSVI native ringtone: IAT slot {label} changed to 0x{current:X} ({}), re-hooking",
+            module_name(current)
+        ));
+        if executable(current) && module_handle(current) != self_mod {
+            targets[index].store(current, Ordering::Release);
+            if replace_audio_slot(image + slot, current, expected[index]) {
+                log_event(&format!("BSVI native ringtone: re-hooked {label} successfully"));
+                continue;
+            }
+        }
+        all_ok = false;
+    }
+    let _ = install_suspect_opus_hook(image);
+    all_ok
+}
+
+pub fn log_diagnostics() {
+    if SERVICE_STATE.load(Ordering::Acquire) != 1 {
+        return;
+    }
+    let img = GAME_IMAGE.load(Ordering::Acquire);
+    let iat_ok = verify_or_rehook_iat(img);
+    let matches = MATCHES.load(Ordering::Relaxed);
+    if matches == 0 {
+        log_event(&format!(
+            "BSVI native ringtone: diag iat_ok={iat_ok} seen_iat={} seen_direct={} has_tone={} matches={matches}",
+            LOGGED_FIRST_ENQUEUE.load(Ordering::Relaxed),
+            LOGGED_FIRST_SUSPECT.load(Ordering::Relaxed),
+            HAS_ACTIVE_TONE.load(Ordering::Relaxed),
+        ));
+    }
+}
+
+fn replace_relay_target(ptr_addr: usize, expected: usize, replacement: usize) -> bool {
+    let mut protection = 0;
+    unsafe {
+        if VirtualProtect(
+            ptr_addr as *const _,
+            size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut protection,
+        ) == 0
+        {
+            return false;
+        }
+        let ptr = ptr_addr as *mut usize;
+        let ok = if ptr.read_unaligned() == expected {
+            ptr.write_unaligned(replacement);
+            true
+        } else {
+            false
+        };
+        VirtualProtect(
+            ptr_addr as *const _,
+            size_of::<usize>(),
+            protection,
+            &mut protection,
+        );
+        if ok {
+            let _ = FlushInstructionCache(
+                GetCurrentProcess(),
+                ptr_addr as *const c_void,
+                size_of::<usize>(),
+            );
+        }
+        ok
+    }
+}
+
+/// When running under Suspect (or any runner that MinHook-detours GTA VI's RAGE
+/// Opus enqueue function `0x4F20AD0` before it reaches the `XApuEnqueueCommand` IAT),
+/// chain cleanly through the runner's `FF 25 00 00 00 00 <u64>` relay slot.
+/// Untouched on Clancy/Vodka/Tequila where `0x4F20AD0` is not detoured.
+fn install_suspect_opus_hook(image: usize) -> bool {
+    if image == 0 {
+        return false;
+    }
+    let fn_addr = image + RAGE_OPUS_ENQUEUE_RVA;
+    let mut head = [0u8; 16];
+    if !read_memory(fn_addr, &mut head) || head[0] != 0xE9 {
+        return false;
+    }
+    let Some(relay) = branch_target(fn_addr, &head) else {
+        return false;
+    };
+    let mut relay_bytes = [0u8; 16];
+    if !read_memory(relay, &mut relay_bytes)
+        || relay_bytes[..6] != [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]
+    {
+        return false;
+    }
+    let target = usize::from_le_bytes(relay_bytes[6..14].try_into().unwrap());
+    let replacement = suspect_opus_enqueue as *const () as usize;
+    if target == replacement {
+        return true;
+    }
+    let self_mod = self_module();
+    if !executable(target) || module_handle(target) == self_mod {
+        return false;
+    }
+    SUSPECT_OPUS_ENQUEUE.store(target, Ordering::Release);
+    if replace_relay_target(relay + 6, target, replacement) {
+        log_event(&format!(
+            "BSVI native ringtone: chained Opus decode hook at 0x{:X} (relay=0x{relay:X} -> {}@0x{target:X})",
+            RAGE_OPUS_ENQUEUE_RVA,
+            module_name(target)
+        ));
+        true
+    } else {
+        SUSPECT_OPUS_ENQUEUE.store(0, Ordering::Release);
+        false
+    }
+}
+
+unsafe extern "system" fn suspect_opus_enqueue(
+    req: *const u8,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> usize {
+    let forward: unsafe extern "system" fn(*const u8, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(SUSPECT_OPUS_ENQUEUE.load(Ordering::Relaxed)) };
+    if req.is_null() {
+        return unsafe { forward(req, a2, a3, a4) };
+    }
+    // Hot path: read `req->size` directly (no kernel VirtualQuery/ReadProcessMemory syscalls
+    // and no shared atomic RMWs). `suspect_native.dll+0xD21730` reads these exact fields immediately.
+    let size = unsafe { req.add(8).cast::<usize>().read_unaligned() };
+    if !LOGGED_FIRST_SUSPECT.load(Ordering::Relaxed)
+        && !LOGGED_FIRST_SUSPECT.swap(true, Ordering::AcqRel)
+    {
+        let data_ptr = unsafe { req.cast::<usize>().read_unaligned() };
+        log_event(&format!(
+            "BSVI native ringtone: first direct Opus enqueue (data=0x{data_ptr:X} size={size})"
+        ));
+    }
+    if size != PACKET_SIZE + 2 || !HAS_ACTIVE_TONE.load(Ordering::Relaxed) {
+        return unsafe { forward(req, a2, a3, a4) };
+    }
+    let data_ptr = unsafe { req.cast::<usize>().read_unaligned() } as *const u8;
+    if data_ptr.is_null() {
+        return unsafe { forward(req, a2, a3, a4) };
+    }
+    let hdr = unsafe { data_ptr.cast::<[u8; 2]>().read_unaligned() };
+    if hdr != [0x40, 0x01] {
+        return unsafe { forward(req, a2, a3, a4) };
+    }
+    let Some(stock) = STOCK.get() else {
+        return unsafe { forward(req, a2, a3, a4) };
+    };
+    let payload_ptr = unsafe { data_ptr.add(2) };
+    let first8 = u64::from_le_bytes(unsafe { payload_ptr.cast::<[u8; 8]>().read_unaligned() });
+    if !stock.may_contain(first8) {
+        return unsafe { forward(req, a2, a3, a4) };
+    }
+    // SAFETY: `[u8; 320]` has alignment 1 and `data_ptr` holds `size == 322` valid bytes.
+    let packet: &Packet = unsafe { &*(payload_ptr as *const Packet) };
+    let Some(&index) = stock.packets.get(packet) else {
+        return unsafe { forward(req, a2, a3, a4) };
+    };
+    let person = wallpaper::protagonist();
+    let framed = person.and_then(|person| {
+        TONES.lock().unwrap_or_else(|error| error.into_inner())[person.index()]
+            .as_ref()
+            .map(|tone| tone.framed.clone())
+    });
+    let Some(framed) = framed else {
+        if !LOGGED_NO_TONE.load(Ordering::Relaxed) && !LOGGED_NO_TONE.swap(true, Ordering::AcqRel)
+        {
+            log_event(&format!(
+                "BSVI native ringtone: matched Dreamy packet #{index} (direct) but no custom tone active for {person:?}"
+            ));
+        }
+        return unsafe { forward(req, a2, a3, a4) };
+    };
+    let mut req_copy = unsafe { req.cast::<[u8; 64]>().read_unaligned() };
+    let replacement_ptr = framed[index].as_ptr() as usize;
+    req_copy[0..8].copy_from_slice(&replacement_ptr.to_le_bytes());
+    if MATCHES.fetch_add(1, Ordering::Relaxed) == 0 {
+        log_event(&format!(
+            "BSVI native ringtone: first stock packet replaced via direct Opus hook (packet=#{index}, {person:?})"
+        ));
+    }
+    unsafe { forward(req_copy.as_ptr(), a2, a3, a4) }
+}
+
 fn install(image: usize, imports: AudioImports) -> Result<(), String> {
     DEQUEUE.store(imports.targets[0], Ordering::Release);
     DISCONNECT.store(imports.targets[1], Ordering::Release);
     ENQUEUE.store(imports.targets[2], Ordering::Release);
-    let replacements = [
-        dequeue as *const () as usize,
-        disconnect as *const () as usize,
-        enqueue as *const () as usize,
-    ];
+    let replacements = our_replacements();
     for (index, &replacement) in replacements.iter().enumerate() {
         let address = image + IMPORTS[index].0;
         if !replace_audio_slot(address, imports.slots[index], replacement) {
@@ -827,39 +1717,62 @@ fn key(connection: usize, data: &[u8]) -> CommandKey {
 
 unsafe extern "system" fn enqueue(connection: usize, command: *const u8, total: *mut u32) -> i32 {
     let forward: unsafe extern "system" fn(usize, *const u8, *mut u32) -> i32 =
-        unsafe { std::mem::transmute(ENQUEUE.load(Ordering::Acquire)) };
-    let Some(stock) = STOCK.get() else {
-        return unsafe { forward(connection, command, total) };
-    };
-    if command.is_null() || connection == 0 {
+        unsafe { std::mem::transmute(ENQUEUE.load(Ordering::Relaxed)) };
+    if command.is_null() {
         return unsafe { forward(connection, command, total) };
     }
     // This is the same packed command whose header the original HLE
     // entry point immediately reads. Filter common commands before copying.
     let kind = unsafe { command.cast::<u32>().read_unaligned() };
-    if kind != 3 || unsafe { command.add(40).cast::<u32>().read_unaligned() } != 320 {
+    if !LOGGED_FIRST_ENQUEUE.load(Ordering::Relaxed)
+        && !LOGGED_FIRST_ENQUEUE.swap(true, Ordering::AcqRel)
+    {
+        let size = unsafe { command.add(40).cast::<u32>().read_unaligned() };
+        let input = unsafe { command.add(44).cast::<usize>().read_unaligned() };
+        log_event(&format!(
+            "BSVI native ringtone: first XApuEnqueueCommand (conn=0x{connection:X} kind={kind} size={size} input=0x{input:X})"
+        ));
+    }
+    if kind != 3 || !HAS_ACTIVE_TONE.load(Ordering::Relaxed) {
         return unsafe { forward(connection, command, total) };
     }
-    let mut request = [0u8; 64];
-    if !read_memory(command as usize, &mut request) {
+    let size = unsafe { command.add(40).cast::<u32>().read_unaligned() };
+    if size != 320 {
         return unsafe { forward(connection, command, total) };
     }
-    let input = usize::from_le_bytes(request[44..52].try_into().unwrap());
-    let mut packet = [0; 320];
-    if !read_memory(input, &mut packet) {
+    let input = unsafe { command.add(44).cast::<usize>().read_unaligned() };
+    if input == 0 {
         return unsafe { forward(connection, command, total) };
     }
-    let Some(&index) = stock.get(&packet) else {
+    let Some(stock) = STOCK.get() else {
         return unsafe { forward(connection, command, total) };
     };
-    let audio = wallpaper::protagonist().and_then(|person| {
+    let input_ptr = input as *const u8;
+    let first8 = u64::from_le_bytes(unsafe { input_ptr.cast::<[u8; 8]>().read_unaligned() });
+    if !stock.may_contain(first8) {
+        return unsafe { forward(connection, command, total) };
+    }
+    // SAFETY: `[u8; 320]` has alignment 1 and `input_ptr` holds `size == 320` valid bytes.
+    let packet: &Packet = unsafe { &*(input_ptr as *const Packet) };
+    let Some(&index) = stock.packets.get(packet) else {
+        return unsafe { forward(connection, command, total) };
+    };
+    let person = wallpaper::protagonist();
+    let audio = person.and_then(|person| {
         TONES.lock().unwrap_or_else(|error| error.into_inner())[person.index()]
             .as_ref()
             .map(|tone| tone.audio.clone())
     });
     let Some(audio) = audio else {
+        if !LOGGED_NO_TONE.load(Ordering::Relaxed) && !LOGGED_NO_TONE.swap(true, Ordering::AcqRel)
+        {
+            log_event(&format!(
+                "BSVI native ringtone: matched Dreamy packet #{index} but no custom tone active for {person:?}"
+            ));
+        }
         return unsafe { forward(connection, command, total) };
     };
+    let mut request = unsafe { command.cast::<[u8; 64]>().read_unaligned() };
     let replacement = audio[index].as_ptr() as usize;
     let command_key = key(connection, &request);
     let recorded = {
@@ -990,6 +1903,6 @@ mod tests {
         assert_eq!(branch_target(0x1000, &code), Some(0x12345));
         code[11] = 0xd0;
         assert_eq!(branch_target(0x1000, &code), None);
-        assert_eq!(audio_target(0, 0, 1000, 0), None);
+        assert_eq!(audio_target(0, 0, 1000, 0, 0, None), None);
     }
 }

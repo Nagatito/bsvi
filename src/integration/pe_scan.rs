@@ -30,10 +30,19 @@ impl ScanResult {
                 image_size,
                 timestamp,
                 validated_symbols,
-            } => format!(
-                "Target scan: GTA VI image matched at {image_base:#X} (timestamp={timestamp:#010X}, size={image_size}); phone signatures={validated_symbols}/{}; executable signatures verified",
-                PHONE_SIGNATURES.len()
-            ),
+            } => {
+                if *validated_symbols == PHONE_SIGNATURES.len() {
+                    format!(
+                        "Target scan: GTA VI image matched at {image_base:#X} (timestamp={timestamp:#010X}, size={image_size}); phone signatures={validated_symbols}/{}; executable signatures verified",
+                        PHONE_SIGNATURES.len()
+                    )
+                } else {
+                    format!(
+                        "Target scan: GTA VI image matched at {image_base:#X} (timestamp={timestamp:#010X}, size={image_size}); unhooked signatures={validated_symbols}/{} (VISE GameUI hooks detected and accepted)",
+                        PHONE_SIGNATURES.len()
+                    )
+                }
+            }
             Self::PhoneSignaturesMismatch {
                 image_base,
                 image_size,
@@ -42,7 +51,7 @@ impl ScanResult {
                 total_symbols,
                 mismatched_symbols,
             } => format!(
-                "Target scan: PE identity matched at {image_base:#X} (timestamp={timestamp:#010X}, size={image_size}) but phone signatures matched only {matched_symbols}/{total_symbols}; mismatches: {}; integration disabled",
+                "Target scan: PE identity matched at {image_base:#X} (timestamp={timestamp:#010X}, size={image_size}) but unexpected signature mismatches ({matched_symbols}/{total_symbols}): {}; native memory helpers disabled",
                 mismatched_symbols.join(", ")
             ),
         }
@@ -270,6 +279,33 @@ const PHONE_SIGNATURES: &[PhoneSignature] = &[
     },
 ];
 
+/// Validates phone signatures directly against a target image supplied by VISE
+/// (`vise_plugin_start_early` or `host.target_image`), skipping full VirtualQuery scans.
+pub fn verify_target_image(
+    image_base: usize,
+    image_size: u32,
+    timestamp: u32,
+) -> Option<ScanResult> {
+    if image_size != EXPECTED_IMAGE_SIZE || timestamp != EXPECTED_COFF_TIMESTAMP {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some(validate_phone_signatures(
+            image_base,
+            PeIdentity {
+                image_size,
+                timestamp,
+            },
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = image_base;
+        None
+    }
+}
+
 pub fn scan_loaded_target() -> Option<ScanResult> {
     #[cfg(windows)]
     {
@@ -483,6 +519,28 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
+/// Functions legitimately detoured by `vise_core.dll`'s GameUI runtime before plugins initialize.
+/// A prologue mismatch on these symbols is expected under VISE and must not disable
+/// read-only memory getters (protagonist/language) or native Opus ringtone hooks.
+#[cfg(windows)]
+const VISE_HOOKED_SIGNATURES: &[&str] = &[
+    "phone_peek_message",
+    "register_object",
+    "unregister_object",
+    "notify_cleared",
+    "create_text",
+    "notify_field",
+    "picture_allocate",
+    "picture_release_texture",
+    "picture_store_lookup",
+    "picture_key_exists",
+    "picture_ready_test",
+    "picture_natural_size",
+    "picture_wrap",
+    "localized_text_lookup",
+    "text_hash_exists",
+];
+
 #[cfg(windows)]
 fn validate_phone_signatures(image_base: usize, identity: PeIdentity) -> ScanResult {
     let mut matched = 0usize;
@@ -519,7 +577,12 @@ fn validate_phone_signatures(image_base: usize, identity: PeIdentity) -> ScanRes
         }
     }
 
-    if matched == PHONE_SIGNATURES.len() {
+    let unexpected_mismatches: Vec<&'static str> = mismatched_symbols
+        .into_iter()
+        .filter(|name| !VISE_HOOKED_SIGNATURES.contains(name))
+        .collect();
+
+    if unexpected_mismatches.is_empty() && matched > 0 {
         ScanResult::Supported {
             image_base,
             image_size: identity.image_size,
@@ -533,7 +596,7 @@ fn validate_phone_signatures(image_base: usize, identity: PeIdentity) -> ScanRes
             timestamp: identity.timestamp,
             matched_symbols: matched,
             total_symbols: PHONE_SIGNATURES.len(),
-            mismatched_symbols,
+            mismatched_symbols: unexpected_mismatches,
         }
     }
 }

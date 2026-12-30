@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::SystemTime,
 };
@@ -19,7 +19,6 @@ static ANIMATION_CACHE: GalleryCache<[crate::import_image::GifFrame]> =
 static THUMBNAIL_CACHE: GalleryCache<Thumbnail> = Mutex::new(std::collections::VecDeque::new());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(4);
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
-static PATH: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State {
     files: Vec::new(),
     gallery_views: [None, None, None],
@@ -32,6 +31,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     settings: [Settings::DEFAULT; 2],
 });
 static SCAN: AtomicBool = AtomicBool::new(false);
+static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
 struct State {
     files: Vec<Arc<Wallpaper>>,
@@ -54,14 +54,14 @@ pub struct Settings {
     pub quality: ImageQuality,
 }
 impl Settings {
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         enabled: true,
         blur: 0,
         rotation: Rotation::Off,
         animation_fps: AnimationFps::Fps15,
         quality: ImageQuality::Standard,
     };
-    fn parse(data: &str, fallback: Self) -> Self {
+    pub(crate) fn parse(data: &str, fallback: Self) -> Self {
         let mut settings = fallback;
         let mut saved_fps = None;
         for line in data.lines() {
@@ -233,12 +233,6 @@ impl Protagonist {
             Self::Lucia => "Lucia",
         }
     }
-    fn filename(self) -> &'static str {
-        match self {
-            Self::Jason => "wallpaper-jason.txt",
-            Self::Lucia => "wallpaper-lucia.txt",
-        }
-    }
 }
 pub fn protagonist() -> Option<Protagonist> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).protagonist
@@ -249,12 +243,6 @@ pub fn detect(protagonist: Option<Protagonist>) -> bool {
     state.protagonist = protagonist;
     changed
 }
-fn settings_name(person: Protagonist) -> &'static str {
-    match person {
-        Protagonist::Jason => "settings-jason.txt",
-        Protagonist::Lucia => "settings-lucia.txt",
-    }
-}
 pub fn settings() -> Settings {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state
@@ -264,6 +252,9 @@ pub fn settings() -> Settings {
 }
 pub fn enabled() -> bool {
     settings().enabled
+}
+pub fn settings_revision() -> u64 {
+    SETTINGS_REVISION.load(Ordering::Acquire)
 }
 pub fn change_setting(setting: Setting) -> std::io::Result<()> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,32 +270,9 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
         Setting::AnimationFps(value) => next.animation_fps = value,
         Setting::Quality(value) => next.quality = value,
     }
-    if let Some(path) = PATH.get() {
-        write_preference(
-            &path.with_file_name(settings_name(person)),
-            &format!(
-                "wallpapers={}\nblur={}\nrotation={}\nanimate_gifs={}\nanimation_fps={}\nquality={}\n",
-                if next.enabled { "on" } else { "off" },
-                next.blur,
-                match next.rotation {
-                    Rotation::Off => "off",
-                    Rotation::All => "on",
-                    Rotation::Favorites => "favorites",
-                    Rotation::Animated => "animated",
-                },
-                if next.animation_fps == AnimationFps::Off {
-                    "off"
-                } else {
-                    "on"
-                },
-                next.animation_fps as u8,
-                match next.quality {
-                    ImageQuality::Standard => "standard",
-                    ImageQuality::High => "high",
-                },
-            ),
-        )?;
-    }
+    crate::config::update(|cfg| {
+        cfg.profiles[person.index()].settings = next;
+    })?;
     if state.rotated[person.index()]
         .as_ref()
         .is_some_and(|item| !next.rotation.includes(item, &state.favorites))
@@ -316,25 +284,24 @@ pub fn change_setting(setting: Setting) -> std::io::Result<()> {
         state.rotation_ready[person.index()] = false;
     }
     state.settings[person.index()] = next;
-    Ok(())
-}
-pub(crate) fn preference_path(name: &str) -> Option<PathBuf> {
-    PATH.get().map(|path| path.with_file_name(name))
-}
-
-pub(crate) fn write_preference(path: &Path, value: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if next != previous {
+        SETTINGS_REVISION.fetch_add(1, Ordering::AcqRel);
     }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, value)?;
-    std::fs::rename(temp, path)
+    Ok(())
 }
 pub const BLUR_STEP: u8 = 5;
 pub const BLUR_LEVELS: usize = (100 / BLUR_STEP) as usize;
 
-fn normalize_blur(value: u8) -> u8 {
+pub(crate) fn normalize_blur(value: u8) -> u8 {
     ((value.min(100) + BLUR_STEP / 2) / BLUR_STEP) * BLUR_STEP
+}
+
+pub(crate) fn blur_radius(blur: u8, width: usize) -> usize {
+    let step = usize::from(normalize_blur(blur) / BLUR_STEP);
+    if step == 0 {
+        return 0;
+    }
+    (step * (width / 128).max(1) * 6).div_ceil(BLUR_LEVELS)
 }
 
 #[derive(Default)]
@@ -399,12 +366,10 @@ impl Filter {
     }
 
     pub fn load() -> Self {
-        match preference_path("gallery-filter.txt")
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .as_deref()
-        {
-            Some("favorites") => Self::Favorites,
-            Some("gifs" | "animated") => Self::Animated,
+        let saved = crate::config::read(|cfg| cfg.gallery_filter.clone());
+        match saved.as_str() {
+            "favorites" => Self::Favorites,
+            "gifs" | "animated" => Self::Animated,
             _ => Self::All,
         }
     }
@@ -415,9 +380,9 @@ impl Filter {
             Self::Favorites => "favorites",
             Self::Animated => "animated",
         };
-        if let Some(path) = preference_path("gallery-filter.txt")
-            && let Err(error) = write_preference(&path, value)
-        {
+        if let Err(error) = crate::config::update(|cfg| {
+            cfg.gallery_filter = value.to_owned();
+        }) {
             log_event(&format!("BSVI: could not save gallery filter ({error})"));
         }
     }
@@ -492,7 +457,7 @@ fn copy_missing(source: &Path, destination: &Path) -> std::io::Result<()> {
     result
 }
 
-fn migrate(old: &Path, new: &Path, wallpapers: bool) -> std::io::Result<()> {
+fn migrate(old: &Path, new: &Path) -> std::io::Result<()> {
     let marker = new.join(".bsvi-migrated");
     if !old.is_dir() || marker.exists() {
         return Ok(());
@@ -511,38 +476,34 @@ fn migrate(old: &Path, new: &Path, wallpapers: bool) -> std::io::Result<()> {
             .and_then(|v| v.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let output = if wallpapers {
-            match ext.as_str() {
-                "jpg" | "jpeg" | "png" => new.join(&name),
-                "cwvi-crop" => {
-                    new.join(text.trim_end_matches(".cwvi-crop").to_owned() + ".bsvi-crop")
-                }
-                _ => continue,
+        let output = match ext.as_str() {
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bsvi-crop" => new.join(&name),
+            "cwvi-crop" => {
+                new.join(text.trim_end_matches(".cwvi-crop").to_owned() + ".bsvi-crop")
             }
-        } else {
-            if !matches!(
-                text,
-                "wallpaper.txt"
-                    | "wallpaper-jason.txt"
-                    | "wallpaper-lucia.txt"
-                    | "wallpapers-enabled.txt"
-            ) {
-                continue;
-            }
-            new.join(&name)
+            _ => continue,
         };
         copy_missing(&path, &output)?;
     }
     std::fs::write(marker, b"1")
 }
 
-pub fn set_directory(dll: &Path) {
-    if let Some(parent) = dll.parent() {
+pub fn set_directory(plugin: &Path) {
+    if let Some(parent) = plugin.parent() {
         let root = parent.join("BSVI");
         let folder = root.join("Wallpapers");
         if let Err(error) = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(&folder)?;
-            migrate(&parent.join("CWVI").join("Wallpapers"), &folder, true)?;
+            migrate(&parent.join("CWVI").join("Wallpapers"), &folder)?;
+            // When migrating from standalone mods/BetterSettings.dll to VISE plugins/BetterSettings.asi
+            // (or vise/plugins/BetterSettings.asi), copy existing wallpapers without overwriting.
+            for ancestor in parent.ancestors().skip(1).take(2) {
+                let legacy_mods = ancestor.join("mods").join("BSVI").join("Wallpapers");
+                if legacy_mods != folder && legacy_mods.is_dir() {
+                    migrate(&legacy_mods, &folder)?;
+                    break;
+                }
+            }
             let icon = root.join("bsvi.png");
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -559,7 +520,7 @@ pub fn set_directory(dll: &Path) {
             Ok(())
         })() {
             crate::append_log(
-                &crate::log_path(dll),
+                &crate::log_path(plugin),
                 &format!("BSVI: wallpaper migration or asset setup failed ({error})"),
             );
         }
@@ -568,59 +529,45 @@ pub fn set_directory(dll: &Path) {
 }
 
 pub fn load(default_log_path: &Path) {
-    let path = if let Some(parent) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let new = parent.join("BetterSettings");
-        if let Err(error) = migrate(&parent.join("Custom Wallpapers VI"), &new, false) {
-            log_event(&format!("BSVI: preference migration failed ({error})"));
-        }
-        new.join("wallpaper.txt")
-    } else {
-        let path = default_log_path.with_file_name("bsvi-wallpaper.txt");
-        let old = default_log_path.with_file_name("cwvi-wallpaper.txt");
-        if old.is_file() {
-            let _ = copy_missing(&old, &path);
-        }
-        path
-    };
-    let enabled = std::fs::read_to_string(path.with_file_name("wallpapers-enabled.txt"))
-        .map(|s| s.trim() != "off")
-        .unwrap_or(true);
-    let _ = PATH.set(path.clone());
+    crate::config::init(default_log_path);
+    let (settings, favorites, saved_profiles) = crate::config::read(|cfg| {
+        (
+            [
+                cfg.profiles[Protagonist::Jason.index()].settings,
+                cfg.profiles[Protagonist::Lucia.index()].settings,
+            ],
+            cfg.favorites.clone(),
+            [
+                (
+                    cfg.profiles[Protagonist::Jason.index()].wallpaper.clone(),
+                    cfg.profiles[Protagonist::Jason.index()].wallpaper_crop,
+                ),
+                (
+                    cfg.profiles[Protagonist::Lucia.index()].wallpaper.clone(),
+                    cfg.profiles[Protagonist::Lucia.index()].wallpaper_crop,
+                ),
+            ],
+        )
+    });
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = State {
         profiles: [None, None],
         rotated: [None, None],
         rotation_request: [0; 2],
         rotation_ready: [false; 2],
         protagonist: None,
-        settings: [Protagonist::Jason, Protagonist::Lucia].map(|person| {
-            let fallback = Settings {
-                enabled,
-                blur: 0,
-                rotation: Rotation::Off,
-                ..Settings::DEFAULT
-            };
-            std::fs::read_to_string(path.with_file_name(settings_name(person)))
-                .map(|data| Settings::parse(&data, fallback))
-                .unwrap_or(fallback)
-        }),
+        settings,
         files: Vec::new(),
         gallery_views: [None, None, None],
-        favorites: std::fs::read_to_string(path.with_file_name("wallpaper-favorites.txt"))
-            .map(|data| data.lines().map(str::to_owned).collect())
-            .unwrap_or_default(),
+        favorites,
     };
     refresh();
     let (files, _) = snapshot();
-    let legacy = std::fs::read_to_string(&path).unwrap_or_default();
     let mut profiles: [Option<Arc<Wallpaper>>; 2] = [None, None];
     for person in [Protagonist::Jason, Protagonist::Lucia] {
-        let saved = std::fs::read_to_string(path.with_file_name(person.filename()))
-            .unwrap_or_else(|_| legacy.clone());
-        let mut lines = saved.lines();
-        let Some(preference) = lines.next() else {
+        let (ref saved_pref, crop) = saved_profiles[person.index()];
+        let Some(preference) = saved_pref.as_deref() else {
             continue;
         };
-        let crop = lines.next().and_then(parse_crop).unwrap_or_default();
         if let Some(item) = files.iter().find(|item| item.preference == preference) {
             let prior = profiles.iter().flatten().find(|previous| {
                 previous.preference == preference && previous.crop.unwrap_or_default() == crop
@@ -891,10 +838,9 @@ pub fn is_favorite(item: &Wallpaper) -> bool {
 }
 
 fn save_favorites(favorites: &[String]) -> std::io::Result<()> {
-    if let Some(path) = preference_path("wallpaper-favorites.txt") {
-        write_preference(&path, &favorites.join("\n"))?;
-    }
-    Ok(())
+    crate::config::update(|cfg| {
+        cfg.favorites = favorites.to_vec();
+    })
 }
 
 pub fn toggle_favorite(item: &Wallpaper) -> std::io::Result<()> {
@@ -929,6 +875,7 @@ pub fn delete(item: &Wallpaper) -> std::io::Result<()> {
         ));
     }
     std::fs::remove_file(&item.source)?;
+    let mut cleared = [false; 2];
     for person in [Protagonist::Jason, Protagonist::Lucia] {
         let i = person.index();
         let is_deleted = |value: &Arc<Wallpaper>| value.preference == item.preference;
@@ -936,23 +883,27 @@ pub fn delete(item: &Wallpaper) -> std::io::Result<()> {
             state.rotated[i] = None;
             state.rotation_ready[i] = false;
         }
-        if !state.profiles[i].as_ref().is_some_and(is_deleted) {
-            continue;
-        }
-        state.profiles[i] = None;
-        if let Some(path) = preference_path(person.filename())
-            && let Err(error) = write_preference(&path, "")
-        {
-            log_event(&format!(
-                "BSVI: could not clear wallpaper preference ({error})"
-            ));
+        if state.profiles[i].as_ref().is_some_and(is_deleted) {
+            state.profiles[i] = None;
+            cleared[i] = true;
         }
     }
     state.files.retain(|file| file.id != item.id);
     state.gallery_views = [None, None, None];
     state.favorites.retain(|value| value != &item.preference);
-    if let Err(error) = save_favorites(&state.favorites) {
-        log_event(&format!("BSVI: could not save favorites ({error})"));
+    let favorites = state.favorites.clone();
+    if let Err(error) = crate::config::update(|cfg| {
+        for (i, was_cleared) in cleared.into_iter().enumerate() {
+            if was_cleared {
+                cfg.profiles[i].wallpaper = None;
+                cfg.profiles[i].wallpaper_crop = Crop::default();
+            }
+        }
+        cfg.favorites = favorites;
+    }) {
+        log_event(&format!(
+            "BSVI: could not update settings after deleting wallpaper ({error})"
+        ));
     }
     match std::fs::remove_file(crop_path(&item.source)) {
         Ok(()) => {}
@@ -996,14 +947,12 @@ pub fn applied(person: Protagonist, item: &Arc<Wallpaper>) {
         person.name(),
         item.name
     ));
-    let Some(path) = PATH.get() else {
-        return;
-    };
     let crop = item.crop.unwrap_or_default();
-    if let Err(error) = write_preference(
-        &path.with_file_name(person.filename()),
-        &format!("{}\n{} {} {}\n", item.preference, crop.x, crop.y, crop.zoom),
-    ) {
+    if let Err(error) = crate::config::update(|cfg| {
+        let profile = &mut cfg.profiles[person.index()];
+        profile.wallpaper = Some(item.preference.clone());
+        profile.wallpaper_crop = crop;
+    }) {
         log_event(&format!("BSVI: wallpaper could not be saved ({error})"));
     }
 }
@@ -1041,7 +990,7 @@ fn read_crop(source: &Path) -> Option<Crop> {
     parse_crop(&data)
 }
 
-fn parse_crop(data: &str) -> Option<Crop> {
+pub(crate) fn parse_crop(data: &str) -> Option<Crop> {
     let mut values = data.split_whitespace().map(str::parse::<u16>);
     let (x, y, zoom) = (
         values.next()?.ok()?,
@@ -1206,7 +1155,7 @@ impl Wallpaper {
             return Ok(pixels);
         }
         let [width, height] = quality.still_size().map(usize::from);
-        let radius = (step * (width / 256) * 12).div_ceil(BLUR_LEVELS);
+        let radius = blur_radius(blur, width);
         Ok(self.textures(quality).blurred[step - 1]
             .pixels
             .get_or_init(|| blur_image(pixels, width, height, radius)))

@@ -14,17 +14,22 @@ if ($env:BSVI_UPDATE_MODE -eq 'notes') {
 if ($env:BSVI_UPDATE_MODE -ne 'install') { throw 'Unexpected update operation.' }
 $game = [Diagnostics.Process]::GetProcessById([int]$env:BSVI_GAME_PID)
 [void]$game.Handle
-$dll = $env:BSVI_UPDATE_DLL
-if (![IO.Path]::IsPathRooted($dll) -or [IO.Path]::GetExtension($dll) -ine '.dll') { throw 'Invalid DLL path.' }
-$oldDigest = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
-$assets = @($release.assets | Where-Object { $_.name -ceq 'BetterSettings.dll' -and $_.state -eq 'uploaded' })
-if ($assets.Count -ne 1) { throw 'This release has no standalone BetterSettings.dll.' }
+$plugin = $env:BSVI_UPDATE_DLL
+$ext = [IO.Path]::GetExtension($plugin)
+if (![IO.Path]::IsPathRooted($plugin) -or ($ext -ine '.asi' -and $ext -ine '.dll')) { throw 'Invalid plugin path.' }
+$oldDigest = (Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash
+$preferredName = if ($ext -ieq '.asi' -or $env:BSVI_UPDATE_FORMAT -eq 'asi') { 'BetterSettings.asi' } else { 'BetterSettings.dll' }
+$assets = @($release.assets | Where-Object { $_.name -ceq $preferredName -and $_.state -eq 'uploaded' })
+if ($assets.Count -ne 1 -and $preferredName -ceq 'BetterSettings.asi') {
+    $assets = @($release.assets | Where-Object { $_.name -ceq 'BetterSettings.dll' -and $_.state -eq 'uploaded' })
+}
+if ($assets.Count -ne 1) { throw ('This release has no standalone ' + $preferredName + '.') }
 $asset = $assets[0]
-$assetUrl = 'https://github.com/Nagatito/bsvi/releases/download/' + $tag + '/BetterSettings.dll'
+$assetUrl = 'https://github.com/Nagatito/bsvi/releases/download/' + $tag + '/' + $asset.name
 if ($asset.browser_download_url -cne $assetUrl -or $asset.digest -notmatch '^sha256:[0-9a-fA-F]{64}$' -or $asset.size -le 0 -or $asset.size -gt 67108864) {
     throw 'Invalid release asset or missing SHA-256.'
 }
-$stage = Join-Path ([IO.Path]::GetDirectoryName($dll)) ('.bsvi-update-' + [guid]::NewGuid() + '.tmp')
+$stage = Join-Path ([IO.Path]::GetDirectoryName($plugin)) ('.bsvi-update-' + [guid]::NewGuid() + '.tmp')
 $backup = $stage + '.bak'
 $client = $null
 $response = $null
@@ -65,8 +70,8 @@ try {
     } finally { $reader.Dispose() }
     [Console]::WriteLine('READY')
     $game.WaitForExit()
-    if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne $oldDigest) { throw 'Installed DLL changed while the game was open.' }
-    [IO.File]::Replace($stage, $dll, $backup)
+    if ((Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash -ne $oldDigest) { throw 'Installed plugin changed while the game was open.' }
+    [IO.File]::Replace($stage, $plugin, $backup)
 } finally {
     if ($outputStream) { $outputStream.Dispose() }
     if ($inputStream) { $inputStream.Dispose() }

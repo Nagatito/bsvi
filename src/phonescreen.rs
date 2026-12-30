@@ -67,6 +67,8 @@ static ECL_CALLS: AtomicU64 = AtomicU64::new(0);
 static ALL_CALLS: AtomicU64 = AtomicU64::new(0);
 static WANTED: AtomicBool = AtomicBool::new(false);
 static COPIES: AtomicU64 = AtomicU64::new(0);
+static LOGGED_FIRST_COPY: AtomicBool = AtomicBool::new(false);
+static TABLE_INSTALL: Mutex<()> = Mutex::new(());
 /// While the page is wanted: Barrier calls seen, texture barriers leaving the
 /// target layout, and 512-wide ones among them (run 403 copied nothing).
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -151,8 +153,7 @@ fn registered(table: usize) -> Option<usize> {
 /// # Safety
 /// `table` is a command list's method table with a Barrier at `slot`.
 unsafe fn wrap_table(table: usize, slot: usize) -> bool {
-    static INSTALL: Mutex<()> = Mutex::new(());
-    let _install = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    let _install = TABLE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     if registered(table).is_some() {
         return true;
     }
@@ -226,12 +227,23 @@ unsafe extern "system" fn reset<const I: usize>(
             // SAFETY: same live list7 interface, now recording.
             let was = unsafe { (at as *const usize).read() };
             if was != 0 && !BARRIERS.iter().any(|&f| f as usize == was) {
-                if let Some(i) = ORIGINALS
-                    .iter()
-                    .position(|f| f.load(Ordering::Acquire) == was)
-                {
-                    let _ = unsafe { crate::title::swap_slot(at, BARRIERS[i] as usize) };
-                } else {
+                let needs_wrap = {
+                    let _install = TABLE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+                    // Re-read under lock so concurrent worker threads never race on VirtualProtect.
+                    let current = unsafe { (at as *const usize).read() };
+                    if current == 0 || BARRIERS.iter().any(|&f| f as usize == current) {
+                        false
+                    } else if let Some(i) = ORIGINALS
+                        .iter()
+                        .position(|f| f.load(Ordering::Acquire) == current)
+                    {
+                        let _ = unsafe { crate::title::swap_slot(at, BARRIERS[i] as usize) };
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if needs_wrap {
                     let _ = unsafe { wrap_table(open, slot) };
                 }
             }
@@ -298,6 +310,9 @@ static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
 /// The page is drawn on the phone while this is true (the shop page is open
 /// and the phone is out).
 pub fn want(on: bool) {
+    if on {
+        LOGGED_FIRST_COPY.store(false, Ordering::Release);
+    }
     WANTED.store(on, Ordering::Release);
 }
 
@@ -362,7 +377,7 @@ unsafe extern "system" fn barrier<const I: usize>(
     ALL_CALLS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: the method we replaced in this list's table.
     let original: Barrier = unsafe { std::mem::transmute(ORIGINALS[I].load(Ordering::Acquire)) };
-    if app::has_surface() && !groups.is_null() && app::current().is_some() {
+    if app::has_surface() && app::has_frame() && !groups.is_null() {
         CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller's groups, as the runtime reads them.
         let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
@@ -379,25 +394,6 @@ unsafe extern "system" fn barrier<const I: usize>(
                 std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, g.NumBarriers as usize)
             };
             for b in barriers {
-                if let Some(texture) = b.pResource.as_ref()
-                    && is_screen(texture)
-                {
-                    // SAFETY: `this` is a command list: its type.
-                    let kind = unsafe { ID3D12CommandList::from_raw_borrowed(&this) }
-                        .map_or(-1, |l| unsafe { l.GetType() }.0);
-                    let key = (
-                        texture.as_raw() as usize,
-                        b.LayoutBefore.0,
-                        b.LayoutAfter.0,
-                        kind,
-                    );
-                    let mut moves = MOVES.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(m) = moves.iter_mut().find(|m| (m.0, m.1, m.2, m.3) == key) {
-                        m.4 += 1;
-                    } else if moves.len() < 48 {
-                        moves.push((key.0, key.1, key.2, key.3, 1));
-                    }
-                }
                 // Out of the target layout (drawn into), or out of the copy
                 // destination (the title's own copies of changed parts keep
                 // a home screen up to date: phone-mod-app run 228).
@@ -408,18 +404,37 @@ unsafe extern "system" fn barrier<const I: usize>(
                 {
                     LEAVING.fetch_add(1, Ordering::Relaxed);
                     if let Some(texture) = b.pResource.as_ref() {
-                        note_wide(texture);
-                    }
-                    // (Only on a direct list: the render-target layout and
-                    // the copy's barriers are not valid on others.)
-                    let direct = unsafe { ID3D12CommandList::from_raw_borrowed(&this) }
-                        .is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT);
-                    if let Some(texture) = b.pResource.as_ref()
-                        && is_screen(texture)
-                        && direct
-                    {
-                        // SAFETY: `this` is the list being recorded.
-                        unsafe { copy_page(this, texture, from, original) };
+                        let d = unsafe { texture.GetDesc() };
+                        if d.Width == u64::from(WIDTH) {
+                            note_wide_desc(&d);
+                            if is_screen_desc(&d) {
+                                // SAFETY: `this` is a command list: its type.
+                                let list_type = unsafe { ID3D12CommandList::from_raw_borrowed(&this) }
+                                    .map(|l| unsafe { l.GetType() });
+                                let kind = list_type.map_or(-1, |t| t.0);
+                                let key = (
+                                    texture.as_raw() as usize,
+                                    b.LayoutBefore.0,
+                                    b.LayoutAfter.0,
+                                    kind,
+                                );
+                                if let Ok(mut moves) = MOVES.try_lock() {
+                                    if let Some(m) =
+                                        moves.iter_mut().find(|m| (m.0, m.1, m.2, m.3) == key)
+                                    {
+                                        m.4 += 1;
+                                    } else if moves.len() < 48 {
+                                        moves.push((key.0, key.1, key.2, key.3, 1));
+                                    }
+                                }
+                                // (Only on a direct list: the render-target layout and
+                                // the copy's barriers are not valid on others.)
+                                if list_type == Some(D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                                    // SAFETY: `this` is the list being recorded.
+                                    unsafe { copy_page(this, texture, d.Format, from, original) };
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -429,11 +444,8 @@ unsafe extern "system" fn barrier<const I: usize>(
     unsafe { original(this, count, groups) }
 }
 
-fn note_wide(texture: &ID3D12Resource) {
-    // SAFETY: a live resource the title's barrier names.
-    let d = unsafe { texture.GetDesc() };
-    if d.Width == u64::from(WIDTH) {
-        let mut wide = WIDE.lock().unwrap_or_else(|e| e.into_inner());
+fn note_wide_desc(d: &D3D12_RESOURCE_DESC) {
+    if let Ok(mut wide) = WIDE.try_lock() {
         let key = (d.Width, d.Height, d.Format.0);
         if wide.len() < 16 && !wide.contains(&key) {
             wide.push(key);
@@ -441,9 +453,7 @@ fn note_wide(texture: &ID3D12Resource) {
     }
 }
 
-fn is_screen(texture: &ID3D12Resource) -> bool {
-    // SAFETY: a live resource the title's barrier names.
-    let d = unsafe { texture.GetDesc() };
+fn is_screen_desc(d: &D3D12_RESOURCE_DESC) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width == u64::from(WIDTH)
         && d.Height == HEIGHT
@@ -451,6 +461,8 @@ fn is_screen(texture: &ID3D12Resource) -> bool {
             || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM
             || d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
 }
+
+
 
 fn upload(gl: &ID3D12GraphicsCommandList, pixels: &[u8]) -> Option<ID3D12Resource> {
     let mut device: Option<ID3D12Device> = None;
@@ -511,6 +523,7 @@ fn upload(gl: &ID3D12GraphicsCommandList, pixels: &[u8]) -> Option<ID3D12Resourc
 unsafe fn copy_page(
     list: *mut core::ffi::c_void,
     texture: &ID3D12Resource,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     layout: D3D12_BARRIER_LAYOUT,
     original: Barrier,
 ) {
@@ -518,17 +531,27 @@ unsafe fn copy_page(
     let Some(gl) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
         return;
     };
-    let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let ring = guard.get_or_insert_with(|| Ring {
-        buffers: std::collections::HashMap::new(),
-        previews: std::collections::HashMap::new(),
-    });
-    let Some((frame, preview)) = app::current() else {
+    let Some((frame, preview_card)) = app::current() else {
         return;
     };
     let active = frame.number;
-    if !ring.buffers.contains_key(&active) {
-        if ring.buffers.len() >= MAX_UPLOADS {
+
+    // Resolve upload buffers without holding RING_STATE across D3D12 API calls.
+    let (cached_frame, frame_cap_reached) = {
+        let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = guard.get_or_insert_with(|| Ring {
+            buffers: std::collections::HashMap::new(),
+            previews: std::collections::HashMap::new(),
+        });
+        (
+            ring.buffers.get(&active).cloned(),
+            ring.buffers.len() >= MAX_UPLOADS,
+        )
+    };
+    let buffer = if let Some(buf) = cached_frame {
+        buf
+    } else {
+        if frame_cap_reached {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 crate::integration::observer::log_event(
@@ -537,23 +560,47 @@ unsafe fn copy_page(
             }
             return;
         }
-        let Some(buffer) = upload(gl, &frame.rgba) else {
+        let Some(new_buf) = upload(gl, &frame.rgba) else {
             return;
         };
-        ring.buffers.insert(active, buffer);
-    }
-    let preview = preview.as_ref().and_then(|card| {
-        if !ring.previews.contains_key(&card.key) && ring.previews.len() < MAX_PREVIEW_UPLOADS {
-            ring.previews.insert(card.key, upload(gl, &card.rgba)?);
-        }
-        Some((card.origin, ring.previews.get(&card.key)?))
-    });
-    let Some(buffer) = ring.buffers.get(&active) else {
-        return;
+        let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = guard.get_or_insert_with(|| Ring {
+            buffers: std::collections::HashMap::new(),
+            previews: std::collections::HashMap::new(),
+        });
+        ring.buffers.entry(active).or_insert(new_buf).clone()
     };
-    // Match barriers::around in the built-in renderer. Zero mip count
-    // selects subresource index 0. The loader can group other writes with
-    // its render pass, so include all prior work and all subsequent uses.
+
+    let preview = preview_card.as_ref().and_then(|card| {
+        let (cached_preview, preview_cap_reached) = {
+            let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = guard.get_or_insert_with(|| Ring {
+                buffers: std::collections::HashMap::new(),
+                previews: std::collections::HashMap::new(),
+            });
+            (
+                ring.previews.get(&card.key).cloned(),
+                ring.previews.len() >= MAX_PREVIEW_UPLOADS,
+            )
+        };
+        if let Some(buf) = cached_preview {
+            Some((card.origin, buf))
+        } else if !preview_cap_reached {
+            let new_buf = upload(gl, &card.rgba)?;
+            let mut guard = RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = guard.get_or_insert_with(|| Ring {
+                buffers: std::collections::HashMap::new(),
+                previews: std::collections::HashMap::new(),
+            });
+            let buf = ring.previews.entry(card.key).or_insert(new_buf).clone();
+            Some((card.origin, buf))
+        } else {
+            None
+        }
+    });
+
+    // Zero mip count selects subresource index 0. Use spec-compliant Enhanced Barriers:
+    // RENDER_TARGET layout strictly pairs with SYNC_RENDER_TARGET + ACCESS_RENDER_TARGET.
     let range = D3D12_BARRIER_SUBRESOURCE_RANGE::default();
     let step = |sb, sa, ab, aa, lb, la| D3D12_TEXTURE_BARRIER {
         SyncBefore: sb,
@@ -567,13 +614,11 @@ unsafe fn copy_page(
         Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
     };
     let drawn = layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET;
-    // From the target layout: into the copy destination and back. From the
-    // copy destination: after the title's own copies, then ours.
     let mut to_copy = if drawn {
         step(
-            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
             D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
             D3D12_BARRIER_ACCESS_COPY_DEST,
             D3D12_BARRIER_LAYOUT_RENDER_TARGET,
             D3D12_BARRIER_LAYOUT_COPY_DEST,
@@ -590,9 +635,9 @@ unsafe fn copy_page(
     };
     let mut back = step(
         D3D12_BARRIER_SYNC_COPY,
-        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_SYNC_RENDER_TARGET,
         D3D12_BARRIER_ACCESS_COPY_DEST,
-        D3D12_BARRIER_ACCESS_COMMON,
+        D3D12_BARRIER_ACCESS_RENDER_TARGET,
         D3D12_BARRIER_LAYOUT_COPY_DEST,
         D3D12_BARRIER_LAYOUT_RENDER_TARGET,
     );
@@ -617,7 +662,7 @@ unsafe fn copy_page(
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    Format: format,
                     Width: WIDTH,
                     Height: HEIGHT,
                     Depth: 1,
@@ -626,11 +671,6 @@ unsafe fn copy_page(
             },
         },
     };
-    // The copy's source format must be the texture's own.
-    // SAFETY: a live texture.
-    let format = unsafe { texture.GetDesc() }.Format;
-    let mut from = from;
-    from.Anonymous.PlacedFootprint.Footprint.Format = format;
     // SAFETY: recording into the caller's list; our barriers go to the original method.
     unsafe {
         original(list, 1, &group(&to_copy));
@@ -645,9 +685,9 @@ unsafe fn copy_page(
             };
             gl.CopyTextureRegion(&to, left, top, 0, &from, Some(&area));
         }
-        if let Some(([x, y], buffer)) = preview {
+        if let Some(([x, y], preview_buf)) = &preview {
             let mut overlay = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                pResource: std::mem::ManuallyDrop::new(Some(preview_buf.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -675,7 +715,7 @@ unsafe fn copy_page(
                     D3D12_BARRIER_LAYOUT_COPY_DEST,
                 )),
             );
-            gl.CopyTextureRegion(&to, x, y, 0, &overlay, None);
+            gl.CopyTextureRegion(&to, *x, *y, 0, &overlay, None);
             std::mem::ManuallyDrop::drop(&mut overlay.pResource);
         }
         app::copied(frame.number);
@@ -688,14 +728,19 @@ unsafe fn copy_page(
         std::mem::ManuallyDrop::drop(&mut to.pResource);
         std::mem::ManuallyDrop::drop(&mut from.pResource);
     }
-    {
+    if let Ok(mut copied) = COPIED.try_lock() {
         let raw = texture.as_raw() as usize;
-        let mut copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copied.iter_mut().find(|c| c.0 == raw) {
             c.1 += 1;
         } else if copied.len() < 32 {
             copied.push((raw, 1));
         }
+    }
+    if !LOGGED_FIRST_COPY.swap(true, Ordering::AcqRel) {
+        crate::integration::observer::log_event(&format!(
+            "BSVI: phone screen first copy submitted (fmt={}, from_layout={})",
+            format.0, layout.0
+        ));
     }
     if COPIES.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!(

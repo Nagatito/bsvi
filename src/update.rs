@@ -10,18 +10,14 @@ use std::{
 
 const HOST: &str = "https://github.com";
 const RELEASES: &str = "/Nagatito/bsvi/releases/";
-const UPDATE_NOTICE: &str = "update-notice.txt";
 
 pub fn note_updated_startup(dll: &Path) {
-    let Some(path) = crate::wallpaper::preference_path(UPDATE_NOTICE) else {
-        return;
-    };
     let Some(directory) = dll.parent().filter(|_| dll.is_absolute()) else {
         return;
     };
     let version = env!("BSVI_INSTALLED_VERSION");
     let seen = format!("seen:{version}");
-    if fs::read_to_string(&path).is_ok_and(|value| value == seen) {
+    if crate::config::read(|cfg| cfg.update_notice.as_deref() == Some(seen.as_str())) {
         return;
     }
     // The backup also identifies an upgrade from v0.2.0, whose updater never wrote a receipt.
@@ -30,8 +26,9 @@ pub fn note_updated_startup(dll: &Path) {
             is_update_backup(&entry.file_name().to_string_lossy())
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
-    }) && let Err(error) = crate::wallpaper::write_preference(&path, version)
-    {
+    }) && let Err(error) = crate::config::update(|cfg| {
+        cfg.update_notice = Some(version.to_owned());
+    }) {
         crate::integration::observer::log_event(&format!(
             "BSVI: could not record update ({error})"
         ));
@@ -39,14 +36,13 @@ pub fn note_updated_startup(dll: &Path) {
 }
 
 pub fn take_updated_notice() -> bool {
-    let Some(path) = crate::wallpaper::preference_path(UPDATE_NOTICE) else {
-        return false;
-    };
     let version = env!("BSVI_INSTALLED_VERSION");
-    if !fs::read_to_string(&path).is_ok_and(|value| value == version) {
+    if !crate::config::read(|cfg| cfg.update_notice.as_deref() == Some(version)) {
         return false;
     }
-    if let Err(error) = crate::wallpaper::write_preference(&path, &format!("seen:{version}")) {
+    if let Err(error) = crate::config::update(|cfg| {
+        cfg.update_notice = Some(format!("seen:{version}"));
+    }) {
         crate::integration::observer::log_event(&format!(
             "BSVI: could not acknowledge update ({error})"
         ));
@@ -207,11 +203,20 @@ pub fn start_install(tag: String) {
 }
 
 fn run_installer(tag: &str) -> std::io::Result<()> {
-    let dll = DLL_PATH
+    let plugin = DLL_PATH
         .get()
-        .ok_or_else(|| std::io::Error::other("DLL path unavailable"))?;
+        .ok_or_else(|| std::io::Error::other("Plugin path unavailable"))?;
+    let format = if plugin
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("asi"))
+    {
+        "asi"
+    } else {
+        "dll"
+    };
     let mut child = helper(tag, "install")?
-        .env("BSVI_UPDATE_DLL", dll)
+        .env("BSVI_UPDATE_DLL", plugin)
+        .env("BSVI_UPDATE_FORMAT", format)
         .env("BSVI_GAME_PID", std::process::id().to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -345,14 +350,14 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("bsvi-{}-{timestamp}", std::process::id()));
         fs::create_dir(&directory).unwrap();
-        let dll = directory.join("BetterSettings.dll");
+        let plugin = directory.join("BetterSettings.asi");
         let old_backups = [
             directory.join(".bsvi-update-00000000-0000-0000-0000-000000000001.tmp.bak"),
             directory.join(".bsvi-update-00000000-0000-0000-0000-000000000002.tmp.bak"),
         ];
         let retained_files = [
-            &dll,
-            &directory.join("BetterSettings.dll.bak"),
+            &plugin,
+            &directory.join("BetterSettings.asi.bak"),
             &directory.join(".bsvi-update-manual.tmp.bak"),
             &directory.join(".bsvi-update-00000000-0000-0000-0000-000000000003.tmp"),
         ];
@@ -363,8 +368,8 @@ mod tests {
             fs::write(path, b"test").unwrap();
         }
 
-        cleanup_backups(&dll).unwrap();
-        cleanup_backups(&dll).unwrap();
+        cleanup_backups(&plugin).unwrap();
+        cleanup_backups(&plugin).unwrap();
 
         for path in old_backups {
             assert!(!path.exists());

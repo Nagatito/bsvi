@@ -2,14 +2,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static PORTUGUESE: AtomicBool = AtomicBool::new(false);
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
-const FILE: &str = "language.txt";
 
 pub fn load() {
-    let choice =
-        crate::wallpaper::preference_path(FILE).and_then(|path| std::fs::read_to_string(path).ok());
-    let value = match choice.as_deref().map(str::trim) {
-        Some("pt-BR") => 1,
-        Some("en") => 2,
+    let choice = crate::config::read(|cfg| cfg.language.clone());
+    let value = match choice.trim() {
+        "pt-BR" => 1,
+        "en" => 2,
         _ => 0,
     };
     LANGUAGE.store(value, Ordering::Release);
@@ -33,9 +31,9 @@ pub fn select(choice: usize) -> std::io::Result<()> {
     let value = ["auto", "pt-BR", "en"]
         .get(choice)
         .ok_or_else(|| std::io::Error::other("invalid language"))?;
-    let path = crate::wallpaper::preference_path(FILE)
-        .ok_or_else(|| std::io::Error::other("preferences unavailable"))?;
-    crate::wallpaper::write_preference(&path, value)?;
+    crate::config::update(|cfg| {
+        cfg.language = (*value).to_owned();
+    })?;
     LANGUAGE.store(choice as u8, Ordering::Release);
     Ok(())
 }
@@ -96,6 +94,14 @@ pub fn text(english: &str) -> &str {
         "Gallery options" => "Opções da galeria",
         "LB / RB or Q / Tab: tabs" => "LB / RB ou Q / Tab: abas",
         "Preview only: ringtone service unavailable." => "Só prévia. Toques indisponíveis.",
+        "Set game folder in Settings (audio.rpf)." => "Defina a pasta do jogo em Configurações.",
+        "Game folder" => "Pasta do jogo",
+        "Select folder (audio.rpf)" => "Selecionar pasta (audio.rpf)",
+        "Selecting folder..." => "Selecionando pasta...",
+        "audio.rpf ready" => "audio.rpf pronto",
+        "audio.rpf not found" => "audio.rpf não encontrado",
+        "Audio hook unavailable" => "Áudio indisponível",
+        "Checking audio.rpf..." => "Verificando audio.rpf...",
         "Open folder" => "Abrir pasta",
         "Reload files" => "Recarregar arquivos",
         "Preview volume" => "Volume da prévia",
@@ -137,7 +143,7 @@ pub fn text(english: &str) -> &str {
         "Confirm · Apply and listen" => "Confirmar · Aplicar e ouvir",
         "Confirm · Restore original" => "Confirmar · Restaurar original",
         "Playing preview…" => "Reproduzindo prévia…",
-        "Left/right adjusts. Confirm." => "Esq./dir. ajusta. Confirme.",
+        "Left/right adjusts blur." => "Esq./dir. ajusta o desfoque.",
         "Checking wallpaper folder..." => "Procurando imagens...",
         "Wallpaper added." => "Imagem importada.",
         "Add from URL" => "Adicionar URL",

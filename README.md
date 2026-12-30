@@ -5,10 +5,10 @@
 **Customize the in-game phone with your own wallpapers and ringtones.**
 
 BetterSettings VI adds a native phone app for managing wallpapers, ringtone
-files, and a small set of phone settings. It is a standalone mod and does not
-require VISE.
+files, and a small set of phone settings. This edition is natively adapted for
+**VISE (VI Script Extender)** as a Rust `.asi` plugin (C ABI 1.2–1.11).
 
-**Current version: v0.4.0** · [Downloads](https://github.com/Nagatito/bsvi/releases) · [Compatibility](#port-compatibility)
+**Current version: v0.4.0 (VISE)** · [VISE](https://github.com/letilav0/VISE) · [Compatibility](#port-compatibility)
 
 ## Features
 
@@ -33,32 +33,29 @@ require VISE.
 
 | Port / environment | Version tested | Status |
 |---|---:|---|
-| Clancy | 1.9.8, 1.9.0 | App tested on 1.9.8 with v0.3.0. Logs show native ringtone replacement active. The app and ringtone replacement also worked on 1.9.0 with earlier BSVI builds. |
-| VODKA | 0.7.5 | App, ringtone previews and animated GIF playback confirmed. Ringtone playback in an actual call awaits confirmation. |
-| Other LARP-based forks | Varies | Compatibility varies by build. Ringtone replacement requires compatible audio imports and a recognized game audio archive. |
+| VISE | ABI 1.6 – 1.11 | Native `.asi` lifecycle (`start_early`, `init`, `shutdown`), `vise.log` output, and VISE-managed hooks with automatic trampoline fallback. |
+| VISE (legacy) | ABI 1.2 – 1.5 | Supported using VISE `target_image` with BSVI inline trampolines. |
+| VODKA / Clancy / Ignition | VISE-supported builds | App, animated GIF/WebP wallpapers, and native Opus ringtone replacement preserved. |
 
 These results do not guarantee compatibility with every game build or every
-fork. Include the port and game versions when reporting a problem.
+fork. Include the VISE, runner, and game versions when reporting a problem.
 
-## Download and install
+## Download and install (VISE)
 
-Download the ZIP package or, when available, `BetterSettings.dll` from
-[GitHub Releases](https://github.com/Nagatito/bsvi/releases).
+Download `BetterSettings-VISE-v0.4.0-win64.zip` or standalone `BetterSettings.asi`
+from your release or GitHub Actions build artifacts.
 
 1. Close the game.
-2. Place `BetterSettings.dll` in your loader's `mods` folder. If you downloaded
-   the ZIP, merge its `mods` folder into your loader's installation folder.
-3. Start the game, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
+2. Place `BetterSettings.asi` in your VISE `plugins` folder (typically `<runner>\plugins\` or `<runner>\vise\plugins\`).
+3. Start the game with VISE active, open the phone, and launch **BSVI** or use the shortcut in the phone's Settings screen.
 
-On first launch, BSVI creates its `mods/BSVI` folder with the app icon and the
-`Wallpapers` and `Ringtones` folders.
+On first launch, BSVI creates `<plugins>\BSVI` with `Wallpapers` and `Ringtones`
+subfolders. If you previously used standalone `mods\BSVI`, existing wallpapers
+and ringtones are copied automatically without overwriting.
 
 When an update is available, open **Settings** to read the release notes and
-start the download. In-app installation requires a standalone DLL in the release
-and applies after you close the game. Once the download is ready, **Settings**
-on the home screen reminds you to restart the game, even if you close the app.
-After a successful restart, BSVI removes its update backups and confirms the
-update under **Settings** the first time you open the app.
+start the download. In-app installation downloads `BetterSettings.asi` (or falls
+back to a compatible standalone DLL) and applies safely after you close the game.
 
 The home screen groups **Wallpapers** and **Ringtones** under **Personalization**
 and shows the active items below their names. The installed version is in the footer.
@@ -150,9 +147,9 @@ ringtone choices are stored per protagonist where applicable.
 
 ## Building from source
 
-The build currently targets Windows x64 with the MSVC toolchain. Install Rust
-stable, the `x86_64-pc-windows-msvc` target, Visual Studio C++ x64 build tools,
-Python, and Pillow. Then run from PowerShell:
+The build targets Windows x64 with the MSVC toolchain. Install Rust stable, the
+`x86_64-pc-windows-msvc` target, Visual Studio C++ x64 build tools, Python, and
+Pillow. Then run from PowerShell:
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
@@ -160,7 +157,10 @@ python -m pip install Pillow
 .\scripts\build.ps1
 ```
 
-The script builds the DLL and stages it under `builds/v0.4.0/`.
+The script compiles the Rust `cdylib` and stages `BetterSettings.asi` under
+`builds/v0.4.0-vise/`. You can also trigger `.github/workflows/build-vise-asi.yml`
+in GitHub Actions to build, test, verify exports (`dumpbin /exports`), and
+download a ready-to-drop VISE ZIP package automatically.
 
 ## How it works
 

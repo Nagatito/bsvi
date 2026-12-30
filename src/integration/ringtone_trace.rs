@@ -5,7 +5,7 @@ use super::{
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,6 +17,7 @@ const ON_CALL: u64 = 0x58;
 static CALL: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 static EVENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static STOP: AtomicBool = AtomicBool::new(false);
 
 static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -36,10 +37,15 @@ pub fn install() {
         return;
     }
     let _ = START.set(Instant::now());
+    STOP.store(false, Ordering::Release);
     trace("diagnostic ready (F8 marks)");
     let _ = std::thread::Builder::new()
         .name("BSVI ringtone trace".into())
         .spawn(marker_worker);
+}
+
+pub fn stop() {
+    STOP.store(true, Ordering::Release);
 }
 
 fn trace(message: &str) {
@@ -121,8 +127,11 @@ unsafe extern "system" {
 fn marker_worker() {
     let mut was_down = false;
     let mut marker = 0;
-    loop {
+    while !STOP.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(35));
+        if STOP.load(Ordering::Acquire) {
+            break;
+        }
         let mut process = 0;
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
