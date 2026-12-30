@@ -158,5 +158,3 @@ BetterSettings VI is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE)
 - The D3D12 phone-screen renderer (`src/phonescreen.rs`) is adapted from PandaMart's `crates/phonemod-hle/src/phonescreen.rs` under GPL-3.0-or-later ([`licenses/PandaMart-GPL-3.0.txt`](licenses/PandaMart-GPL-3.0.txt)).
 - The `opus-pure` dependency and its attribution are included under [`vendor/opus-pure/`](vendor/opus-pure/).
 - Built for [VISE (VI Script Extender)](https://github.com/letilav0/VISE).
-
-portwatch-verify-mxgjgj2lfusu
